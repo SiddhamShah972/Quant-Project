@@ -1,0 +1,177 @@
+"""Fast vectorised factor backtests with realistic frictions.
+
+A signal at the close of day ``t`` becomes a dollar-neutral, gross-1 portfolio
+(rank-weighted, optionally sector-neutral). With ``delay=1`` it trades at the
+next close, so the strategy is executable on end-of-day data. Transaction costs
+are charged on traded notional. All series are aligned on the *signal* date.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from ..expr.ops import EvalContext, cs_rank, grp_demean
+from .metrics import ANN, finite, max_drawdown, rowwise_corr, sharpe
+
+__all__ = ["BacktestConfig", "SplitConfig", "Segments", "make_segments", "FactorRun", "Backtester", "smooth_weights"]
+
+
+@dataclass
+class BacktestConfig:
+    delay: int = 1  # days between signal and execution (1 = trade next close)
+    cost_bps: float = 5.0  # one-way cost per unit of traded notional (commission + spread + impact)
+    neutralize: str = "sector"  # "none" | "market" | "sector"
+    min_assets: int = 20  # skip days with fewer tradable names
+
+
+@dataclass
+class SplitConfig:
+    train: float = 0.5
+    validation: float = 0.3
+    embargo: int = 10  # trading days dropped between segments to stop leakage
+
+
+@dataclass
+class Segments:
+    train: slice
+    validation: slice
+    test: slice
+
+    @property
+    def search_end(self) -> int:
+        """Rows before this index are visible to the research loop."""
+        return self.validation.stop
+
+    def as_dict(self, dates: np.ndarray) -> dict:
+        def rng(s: slice):
+            if s.stop <= s.start:
+                return None
+            return [str(dates[s.start]), str(dates[s.stop - 1]), s.stop - s.start]
+
+        return {"train": rng(self.train), "validation": rng(self.validation), "test": rng(self.test)}
+
+
+def make_segments(T: int, cfg: SplitConfig, delay: int = 1) -> Segments:
+    if not (0 < cfg.train < 1 and 0 < cfg.validation < 1 and cfg.train + cfg.validation < 1):
+        raise ValueError("split fractions must be in (0, 1) and leave room for a test segment")
+    gap = max(cfg.embargo, delay + 1)
+    a = int(T * cfg.train)
+    b = int(T * (cfg.train + cfg.validation))
+    seg = Segments(train=slice(0, a), validation=slice(a + gap, b), test=slice(b + gap, T))
+    for name in ("train", "validation", "test"):
+        s = getattr(seg, name)
+        if s.stop - s.start < 60:
+            raise ValueError(f"{name} segment has only {s.stop - s.start} days; need more history")
+    return seg
+
+
+@dataclass
+class FactorRun:
+    """Daily series of a factor portfolio, aligned on signal date."""
+
+    pnl_gross: np.ndarray
+    cost: np.ndarray
+    turnover: np.ndarray
+    ic: np.ndarray
+    coverage: np.ndarray
+
+    @property
+    def pnl_net(self) -> np.ndarray:
+        return self.pnl_gross - self.cost
+
+    def stats(self, seg: slice) -> dict:
+        net = self.pnl_net[seg]
+        gross = self.pnl_gross[seg]
+        ic = finite(self.ic[seg])
+        to = finite(self.turnover[seg][np.isfinite(gross)])
+        f = finite(net)
+        ic_sd = ic.std(ddof=1) if ic.size > 2 else np.nan
+        return {
+            "sharpe": sharpe(net),
+            "sharpe_gross": sharpe(gross),
+            "ann_return": float(f.mean() * ANN) if f.size else float("nan"),
+            "ann_vol": float(f.std(ddof=1) * np.sqrt(ANN)) if f.size > 1 else float("nan"),
+            "max_drawdown": max_drawdown(net),
+            "ic": float(ic.mean()) if ic.size else float("nan"),
+            "icir": float(ic.mean() / ic_sd * np.sqrt(ANN)) if ic.size > 2 and ic_sd > 0 else float("nan"),
+            "turnover": float(to.mean()) if to.size else float("nan"),
+            "coverage": float(np.nanmean(self.coverage[seg])) if np.isfinite(self.coverage[seg]).any() else 0.0,
+            "n_days": int(f.size),
+        }
+
+
+class Backtester:
+    """Re-usable backtest engine bound to one panel (precomputes return ranks)."""
+
+    def __init__(self, fwd: np.ndarray, universe: np.ndarray, ctx: EvalContext, cfg: BacktestConfig):
+        self.cfg = cfg
+        self.ctx = ctx
+        self.universe = universe
+        self.fwd = np.where(universe, fwd, np.nan)
+        self.fwd_rank = cs_rank(ctx, self.fwd)
+        self._live_rows = np.isfinite(self.fwd).sum(axis=1) >= cfg.min_assets
+
+    def weights(self, signal: np.ndarray) -> np.ndarray:
+        r = cs_rank(self.ctx, signal)  # universe-restricted, centred ranks
+        return self._weights_from_rank(r), r
+
+    def _weights_from_rank(self, r: np.ndarray) -> np.ndarray:
+        if self.cfg.neutralize == "sector" and self.ctx.groups is not None:
+            x = grp_demean(self.ctx, r)
+        else:
+            x = r
+        valid = np.isfinite(x)
+        n = valid.sum(axis=1, keepdims=True)
+        x0 = np.where(valid, x, 0.0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            x0 = np.where(valid, x0 - x0.sum(axis=1, keepdims=True) / n, 0.0)
+            gross = np.abs(x0).sum(axis=1, keepdims=True)
+            w = np.where(gross > 1e-12, x0 / gross, 0.0)
+        w[(n[:, 0] < self.cfg.min_assets)] = 0.0
+        return w
+
+    def run(self, signal: np.ndarray, weights: np.ndarray | None = None) -> FactorRun:
+        if weights is None:
+            w, r = self.weights(signal)
+        else:
+            w = weights
+            r = cs_rank(self.ctx, signal) if signal is not None else None
+        active = np.abs(w).sum(axis=1) > 0
+        fz = np.where(np.isfinite(self.fwd), self.fwd, 0.0)
+        pnl = (w * fz).sum(axis=1)
+        prev = np.vstack([np.zeros((1, w.shape[1])), w[:-1]])
+        turnover = np.abs(w - prev).sum(axis=1)
+        cost = turnover * self.cfg.cost_bps / 1e4
+        ok = active & self._live_rows
+        pnl = np.where(ok, pnl, np.nan)
+        cost = np.where(ok, cost, np.nan)
+        turnover = np.where(ok, turnover, np.nan)
+        if r is not None:
+            ic = rowwise_corr(r, self.fwd_rank, min_obs=self.cfg.min_assets)
+            cov = np.isfinite(r).sum(axis=1) / np.maximum(self.universe.sum(axis=1), 1)
+        else:
+            ic = np.full(w.shape[0], np.nan)
+            cov = (np.abs(w) > 0).sum(axis=1) / np.maximum(self.universe.sum(axis=1), 1)
+        ic = np.where(ok, ic, np.nan)
+        return FactorRun(pnl_gross=pnl, cost=cost, turnover=turnover, ic=ic, coverage=cov.astype(float))
+
+
+def smooth_weights(w: np.ndarray, halflife: float) -> np.ndarray:
+    """Exponentially smooth target weights to cut turnover; keeps gross = 1."""
+    if not halflife or halflife <= 0:
+        return w
+    a = 1.0 - 0.5 ** (1.0 / halflife)
+    out = np.empty_like(w)
+    cur = np.zeros(w.shape[1])
+    for t in range(w.shape[0]):
+        if np.abs(w[t]).sum() == 0:
+            cur = np.zeros(w.shape[1])
+        else:
+            cur = (1 - a) * cur + a * w[t]
+            g = np.abs(cur).sum()
+            if g > 0:
+                cur = cur / g
+        out[t] = cur
+    return out

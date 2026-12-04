@@ -1,0 +1,95 @@
+"""Combine library factors into one tradable portfolio."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from ..expr.evaluator import Evaluator
+from ..expr.nodes import canonical, parse, strip_neg
+from ..expr.ops import cs_zscore
+from .backtest import Backtester, FactorRun, smooth_weights
+from .metrics import finite
+
+__all__ = ["PortfolioSpec", "factor_signal", "combine", "fit_weights", "portfolio_run"]
+
+
+@dataclass
+class PortfolioSpec:
+    factors: list[str]
+    weights: list[float]
+    method: str
+    halflife: float
+
+    def to_dict(self) -> dict:
+        return {"factors": self.factors, "weights": [float(w) for w in self.weights],
+                "method": self.method, "halflife": float(self.halflife)}
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "PortfolioSpec":
+        return cls(list(d["factors"]), [float(w) for w in d["weights"]], d["method"], float(d["halflife"]))
+
+
+def factor_signal(ev: Evaluator, expr: str) -> np.ndarray:
+    """Oriented signal (higher = more attractive) for an expression."""
+    node = canonical(parse(expr, ev.fields))
+    sig = ev.evaluate(strip_neg(node))
+    return -sig if node.op == "neg" else sig
+
+
+def combine(ev: Evaluator, exprs: list[str], weights) -> np.ndarray:
+    total = None
+    wsum = None
+    for e, w in zip(exprs, weights):
+        if w == 0:
+            continue
+        z = cs_zscore(ev.ctx, factor_signal(ev, e))
+        z = np.clip(z, -3.0, 3.0)
+        valid = np.isfinite(z)
+        part = np.where(valid, z * w, 0.0)
+        total = part if total is None else total + part
+        cover = valid * abs(w)
+        wsum = cover if wsum is None else wsum + cover
+    if total is None:
+        raise ValueError("no factors with non-zero weight")
+    with np.errstate(invalid="ignore", divide="ignore"):
+        out = total / wsum
+    out[wsum == 0] = np.nan
+    return out
+
+
+def fit_weights(method: str, runs: list[FactorRun], fit: slice, shrinkage: float = 0.5) -> np.ndarray:
+    n = len(runs)
+    eq = np.ones(n) / n
+    if n == 1 or method == "equal":
+        return eq
+    if method == "icir":
+        s = []
+        for r in runs:
+            ic = finite(r.ic[fit])
+            s.append(ic.mean() / ic.std(ddof=1) if ic.size > 20 and ic.std(ddof=1) > 0 else 0.0)
+        s = np.clip(np.array(s), 0, None)
+        return s / s.sum() if s.sum() > 0 else eq
+    if method == "mvo":
+        P = np.column_stack([r.pnl_net[fit] for r in runs])
+        P = P[np.isfinite(P).all(axis=1)]
+        if P.shape[0] < 60:
+            return eq
+        mu = P.mean(axis=0)
+        cov = np.cov(P, rowvar=False)
+        cov = (1 - shrinkage) * cov + shrinkage * np.diag(np.diag(cov))
+        try:
+            w = np.linalg.solve(cov + 1e-12 * np.eye(n), mu)
+        except np.linalg.LinAlgError:
+            return eq
+        w = np.clip(w, 0, None)
+        return w / w.sum() if w.sum() > 0 else eq
+    raise ValueError(f"unknown combination method {method!r}")
+
+
+def portfolio_run(ev: Evaluator, bt: Backtester, spec: PortfolioSpec) -> tuple[FactorRun, np.ndarray]:
+    sig = combine(ev, spec.factors, spec.weights)
+    w, _ = bt.weights(sig)
+    w = smooth_weights(w, spec.halflife)
+    return bt.run(sig, weights=w), w

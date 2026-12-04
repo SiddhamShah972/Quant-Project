@@ -1,0 +1,266 @@
+"""Persistent and working memory shared by the agents.
+
+``KnowledgeBase`` (on disk, survives runs)
+    * factor library (accepted factors with full provenance),
+    * trial ledger: every hypothesis ever evaluated. This makes multiple-testing
+      corrections honest across runs and stops the swarm re-testing old ideas,
+    * validation-trial statistics used by the Deflated Sharpe Ratio,
+    * learned agent state (priors, bandits, meta policy), so a second run starts
+      smarter than the first,
+    * holdout-usage counter, so repeated peeking at the test set is visible.
+
+``ResultStore`` (in memory, one run)
+    Full daily series of evaluated factors. It exposes a *train-only* view to
+    the research agents and a *sealed* view (train + validation) to the critic,
+    enforcing the information barrier between search and validation.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import time
+from dataclasses import asdict, dataclass, field
+from pathlib import Path
+
+import numpy as np
+
+from .analytics.backtest import FactorRun, Segments
+
+__all__ = ["FactorRecord", "KnowledgeBase", "ResultStore", "atomic_write_json"]
+
+
+def atomic_write_json(path: Path, obj) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(obj, fh, indent=2, default=_default)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+        raise
+
+
+def _default(o):
+    if isinstance(o, np.generic):
+        return o.item()
+    if isinstance(o, float) and not np.isfinite(o):
+        return None
+    return str(o)
+
+
+def _clean_floats(d):
+    if isinstance(d, dict):
+        return {k: _clean_floats(v) for k, v in d.items()}
+    if isinstance(d, list):
+        return [_clean_floats(v) for v in d]
+    if isinstance(d, (float, np.floating)):
+        v = float(d)
+        return v if np.isfinite(v) else None
+    if isinstance(d, np.integer):
+        return int(d)
+    return d
+
+
+@dataclass
+class FactorRecord:
+    expr: str  # oriented, canonical expression (higher value = buy)
+    key: str  # sign-free hypothesis identity
+    origin: str  # "gp" | "llm" | "seed" | ...
+    operator: str
+    round: int
+    run_id: str
+    train: dict
+    validation: dict
+    dsr: float
+    accepted_at: str = field(default_factory=lambda: time.strftime("%Y-%m-%dT%H:%M:%S"))
+    rationale: str = ""
+    status: str = "active"  # active | retired
+    retired_reason: str = ""
+
+    def to_dict(self) -> dict:
+        return _clean_floats(asdict(self))
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "FactorRecord":
+        known = {k: d[k] for k in cls.__dataclass_fields__ if k in d}
+        return cls(**known)
+
+
+class KnowledgeBase:
+    def __init__(self, state_dir: str | Path):
+        self.dir = Path(state_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self.library: dict[str, FactorRecord] = {}
+        self.ledger: dict[str, dict] = {}
+        self.validation_srs: list[float] = []  # per-period Sharpe of every validation trial
+        self.validation_avg_corr: float = 0.0
+        self.agent_state: dict[str, dict] = {}
+        self.meta: dict = {"runs": [], "holdout_views": 0, "fingerprint": None}
+        self.portfolio_spec: dict | None = None
+        self._new_trials: list[dict] = []
+        self._load()
+
+    # ---- persistence -------------------------------------------------------
+    @property
+    def _paths(self):
+        d = self.dir
+        return {
+            "library": d / "library.json",
+            "ledger": d / "ledger.jsonl",
+            "state": d / "agent_state.json",
+            "meta": d / "meta.json",
+            "validation": d / "validation_trials.json",
+            "portfolio": d / "portfolio.json",
+        }
+
+    def _load(self) -> None:
+        p = self._paths
+        if p["library"].exists():
+            for d in json.loads(p["library"].read_text()):
+                rec = FactorRecord.from_dict(d)
+                self.library[rec.key] = rec
+        if p["ledger"].exists():
+            with open(p["ledger"], encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue  # tolerate a torn last line after a crash
+                    self.ledger[rec["key"]] = {**self.ledger.get(rec["key"], {}), **rec}
+        if p["state"].exists():
+            self.agent_state = json.loads(p["state"].read_text())
+        if p["meta"].exists():
+            self.meta.update(json.loads(p["meta"].read_text()))
+        if p["validation"].exists():
+            v = json.loads(p["validation"].read_text())
+            self.validation_srs = [float(x) for x in v.get("srs", []) if x is not None]
+            self.validation_avg_corr = float(v.get("avg_corr", 0.0))
+        if p["portfolio"].exists():
+            self.portfolio_spec = json.loads(p["portfolio"].read_text())
+
+    def save(self) -> None:
+        p = self._paths
+        atomic_write_json(p["library"], [r.to_dict() for r in self.library.values()])
+        atomic_write_json(p["state"], _clean_floats(self.agent_state))
+        atomic_write_json(p["meta"], _clean_floats(self.meta))
+        atomic_write_json(
+            p["validation"], {"srs": _clean_floats(self.validation_srs), "avg_corr": self.validation_avg_corr}
+        )
+        if self.portfolio_spec is not None:
+            atomic_write_json(p["portfolio"], _clean_floats(self.portfolio_spec))
+        if self._new_trials:
+            with open(p["ledger"], "a", encoding="utf-8") as fh:
+                for rec in self._new_trials:
+                    fh.write(json.dumps(_clean_floats(rec), default=_default) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            self._new_trials.clear()
+
+    # ---- trials --------------------------------------------------------------
+    def seen(self, key: str) -> bool:
+        return key in self.ledger
+
+    def record_trial(self, rec: dict) -> None:
+        rec = _clean_floats(rec)
+        self.ledger[rec["key"]] = {**self.ledger.get(rec["key"], {}), **rec}
+        self._new_trials.append(rec)
+
+    def record_validation(self, key: str, verdict: str, reasons: list[str], val_sr_per_period: float) -> None:
+        if np.isfinite(val_sr_per_period):
+            self.validation_srs.append(float(val_sr_per_period))
+        self.record_trial({"key": key, "submitted": True, "verdict": verdict, "reasons": reasons})
+
+    @property
+    def n_trials(self) -> int:
+        return len(self.ledger)
+
+    @property
+    def n_validation_trials(self) -> int:
+        return len(self.validation_srs)
+
+    # ---- library -------------------------------------------------------------
+    def active_factors(self) -> list[FactorRecord]:
+        return [r for r in self.library.values() if r.status == "active"]
+
+    def add_factor(self, rec: FactorRecord) -> None:
+        self.library[rec.key] = rec
+
+    def retire(self, key: str, reason: str) -> None:
+        if key in self.library:
+            self.library[key].status = "retired"
+            self.library[key].retired_reason = reason
+
+
+class ResultStore:
+    """Daily series of evaluated factors for the current run (bounded memory)."""
+
+    def __init__(self, segments: Segments, capacity: int = 4000):
+        self.seg = segments
+        self.capacity = capacity
+        self._runs: dict[str, dict] = {}
+        self._protected: set[str] = set()
+
+    def __contains__(self, key: str) -> bool:
+        return key in self._runs
+
+    def put(self, key: str, expr: str, run: FactorRun, fitness: float) -> None:
+        self._runs[key] = {
+            "expr": expr,
+            "fitness": float(fitness) if np.isfinite(fitness) else -np.inf,
+            "pnl_gross": run.pnl_gross.astype(np.float32),
+            "cost": run.cost.astype(np.float32),
+            "turnover": run.turnover.astype(np.float32),
+            "ic": run.ic.astype(np.float32),
+            "coverage": run.coverage.astype(np.float32),
+        }
+        if len(self._runs) > self.capacity:
+            self._evict()
+
+    def _evict(self) -> None:
+        victims = sorted(
+            (k for k in self._runs if k not in self._protected), key=lambda k: self._runs[k]["fitness"]
+        )
+        for k in victims[: max(1, len(self._runs) - self.capacity)]:
+            del self._runs[k]
+
+    def protect(self, key: str) -> None:
+        self._protected.add(key)
+
+    def unprotect(self, key: str) -> None:
+        self._protected.discard(key)
+
+    def expr(self, key: str) -> str:
+        return self._runs[key]["expr"]
+
+    def _run(self, key: str, upto: int | None) -> FactorRun:
+        r = self._runs[key]
+        sl = slice(0, upto)
+        return FactorRun(
+            pnl_gross=r["pnl_gross"][sl].astype(np.float64),
+            cost=r["cost"][sl].astype(np.float64),
+            turnover=r["turnover"][sl].astype(np.float64),
+            ic=r["ic"][sl].astype(np.float64),
+            coverage=r["coverage"][sl].astype(np.float64),
+        )
+
+    def train_view(self, key: str) -> FactorRun:
+        """What research agents may see: training rows only."""
+        return self._run(key, self.seg.train.stop)
+
+    def train_pnl(self, key: str) -> np.ndarray:
+        r = self._runs[key]
+        tr = self.seg.train
+        return (r["pnl_gross"][tr] - r["cost"][tr]).astype(np.float64)
+
+    def sealed(self, key: str) -> FactorRun:
+        """Train + validation rows: for the critic and portfolio agent only."""
+        return self._run(key, self.seg.validation.stop)

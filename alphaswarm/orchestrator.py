@@ -1,0 +1,253 @@
+"""Wires data, shared memory and agents together and runs research rounds.
+
+Information barrier
+-------------------
+The search loop only ever receives the *search panel* (train + validation
+rows). The final test segment is physically cut off and evaluated once, at
+the end, by :meth:`Swarm.evaluate_holdout`. Each holdout evaluation is
+counted in the knowledge base so repeated peeking is visible in reports.
+"""
+
+from __future__ import annotations
+
+import logging
+import time
+from pathlib import Path
+from typing import Callable
+
+import numpy as np
+
+from .agents.base import Policy, SwarmContext
+from .agents.critic import CriticAgent
+from .agents.evaluator import EvaluatorAgent
+from .agents.llm_researcher import LLMResearchAgent
+from .agents.meta import MetaAgent
+from .agents.portfolio import PortfolioAgent
+from .agents.researcher import ResearchAgent
+from .analytics.backtest import Backtester, make_segments
+from .analytics.metrics import rowwise_corr
+from .analytics.portfolio import PortfolioSpec, factor_signal, portfolio_run
+from .bus import MessageBus, Topics
+from .config import DataConfig, RunConfig
+from .data.loaders import load_table, load_yfinance
+from .data.panel import MarketPanel, build_universe
+from .data.synthetic import generate_market
+from .expr.evaluator import Evaluator
+from .expr.nodes import parse
+from .expr.ops import EvalContext, cs_rank
+from .memory import KnowledgeBase, ResultStore
+
+log = logging.getLogger("alphaswarm")
+
+__all__ = ["Swarm", "load_panel"]
+
+
+def load_panel(dcfg: DataConfig) -> MarketPanel:
+    src = dcfg.source.lower()
+    if src == "synthetic":
+        return generate_market(dcfg.synthetic)
+    if src in ("csv", "parquet", "table", "file"):
+        if not dcfg.path:
+            raise ValueError("data.path is required for file sources")
+        return load_table(dcfg.path, sector_map_path=dcfg.sector_map, max_abs_return=dcfg.max_abs_return)
+    if src == "yfinance":
+        if not dcfg.tickers or not dcfg.start:
+            raise ValueError("data.tickers and data.start are required for yfinance")
+        return load_yfinance(dcfg.tickers, dcfg.start, dcfg.end)
+    raise ValueError(f"unknown data source {dcfg.source!r}")
+
+
+def _eval_stack(panel: MarketPanel, cfg: RunConfig, cache_bytes: int):
+    uni = build_universe(panel, cfg.universe)
+    ectx = EvalContext(universe=uni, groups=panel.groups, min_assets=cfg.backtest.min_assets)
+    ev = Evaluator(panel.fields, ectx, cache_bytes=cache_bytes)
+    bt = Backtester(panel.forward_returns(cfg.backtest.delay), uni, ectx, cfg.backtest)
+    return uni, ectx, ev, bt
+
+
+class Swarm:
+    def __init__(self, cfg: RunConfig, panel: MarketPanel | None = None, llm_client=None):
+        self.cfg = cfg
+        self.full_panel = panel if panel is not None else load_panel(cfg.data)
+        self.state_dir = Path(cfg.state_dir)
+        self.kb = KnowledgeBase(self.state_dir)
+        fp = self.full_panel.fingerprint()
+        prev = self.kb.meta.get("fingerprint")
+        self.data_changed = prev is not None and prev != fp
+        if self.data_changed:
+            log.warning("data differs from the previous run in %s: library will be re-validated", self.state_dir)
+        self.kb.meta["fingerprint"] = fp
+
+        self.segments = make_segments(self.full_panel.T, cfg.split, cfg.backtest.delay)
+        search = self.full_panel.slice(0, self.segments.search_end)
+        uni, ectx, ev, bt = _eval_stack(search, cfg, cfg.cache_mb * 2**20)
+        if uni[self.segments.train].sum(axis=1).mean() < cfg.backtest.min_assets:
+            raise ValueError(
+                "fewer tradable names per day than backtest.min_assets: relax the universe filters or add assets"
+            )
+        scfg = cfg.search
+        policy = Policy(
+            batch_size=scfg.batch_size,
+            complexity_penalty=scfg.complexity_penalty,
+            novelty_penalty=scfg.novelty_penalty,
+            submit_threshold=scfg.submit_threshold,
+            max_submissions=scfg.max_submissions_per_round,
+            max_depth=scfg.max_depth,
+            llm_share=0.25 if cfg.llm.enabled else 0.0,
+        )
+        self.run_id = time.strftime("%Y%m%d-%H%M%S")
+        self.bus = MessageBus(self.state_dir / "messages.jsonl")
+        self.ctx = SwarmContext(
+            cfg=cfg, panel=search, segments=self.segments, universe=uni, evaluator=ev, backtester=bt,
+            store=ResultStore(self.segments), kb=self.kb, policy=policy, run_id=self.run_id,
+            rng=np.random.default_rng(scfg.seed + len(self.kb.meta.get("runs", []))),
+        )
+        c = self.ctx
+        self.researcher = ResearchAgent(self.bus, c)
+        self.evaluator = EvaluatorAgent(self.bus, c)
+        self.critic = CriticAgent(self.bus, c)
+        self.portfolio = PortfolioAgent(self.bus, c)
+        self.meta = MetaAgent(self.bus, c)
+        self.llm = LLMResearchAgent(self.bus, c, client=llm_client) if cfg.llm.enabled else None
+        self.agents = [a for a in (self.researcher, self.evaluator, self.critic, self.portfolio, self.meta, self.llm) if a]
+        for a in self.agents:
+            if a.name in self.kb.agent_state:
+                try:
+                    a.load_state(self.kb.agent_state[a.name])
+                except Exception as exc:  # corrupt or outdated state must not block a run
+                    log.warning("could not restore state for %s: %s", a.name, exc)
+        self.researcher.grammar.limits.max_depth = policy.max_depth
+        self.round_offset = int(self.kb.meta.get("rounds_total", 0))
+        self.history: list[dict] = []
+        self.final_spec: PortfolioSpec | None = None
+
+        self.bus.publish(
+            Topics.DATA_REPORT,
+            "orchestrator",
+            {
+                "quality": {k: v for k, v in self.full_panel.quality.items() if k != "synthetic"},
+                "segments": self.segments.as_dict(self.full_panel.dates),
+                "avg_tradable_names": float(uni.sum(axis=1).mean()),
+                "fields": sorted(search.fields),
+                "fingerprint": fp,
+                "data_changed": self.data_changed,
+            },
+        )
+        self.retired_on_start = self.critic.revalidate_library() if self.kb.active_factors() else []
+        if self.kb.active_factors():
+            self.bus.publish(Topics.LIBRARY_UPDATED, "orchestrator", {"reason": "startup"})
+
+    # ------------------------------------------------------------------
+    def run(self, rounds: int | None = None, progress: Callable[[dict], None] | None = None) -> list[dict]:
+        rounds = self.cfg.search.rounds if rounds is None else rounds
+        try:
+            for i in range(rounds):
+                r = self.round_offset + i
+                self.ctx.round = self.bus.round = r
+                t0 = time.perf_counter()
+                self.bus.publish(Topics.ROUND_START, "orchestrator", {"round": r})
+                snap = self._snapshot(r, time.perf_counter() - t0)
+                self.bus.publish(Topics.ROUND_COMPLETED, "orchestrator", snap)
+                snap["policy"] = self.ctx.policy.as_dict()
+                self.history.append(snap)
+                self._checkpoint(rounds_done=i + 1)
+                if progress:
+                    progress(snap)
+        finally:
+            self.final_spec = self.portfolio.finalize()
+            if self.final_spec is not None:
+                self.kb.portfolio_spec = {
+                    **self.final_spec.to_dict(),
+                    "fitted_through": str(self.full_panel.dates[self.segments.validation.stop - 1]),
+                    "backtest": vars(self.cfg.backtest),
+                    "universe": vars(self.cfg.universe),
+                }
+            self.kb.meta.setdefault("runs", []).append(
+                {"run_id": self.run_id, "rounds": len(self.history), "library": len(self.kb.active_factors())}
+            )
+            self._checkpoint(rounds_done=len(self.history), final=True)
+            self.evaluator.close()
+            self.bus.close()
+        return self.history
+
+    def _snapshot(self, r: int, seconds: float) -> dict:
+        cur = self.meta.cur
+        pf = self.portfolio.current
+        return {
+            "round": r,
+            "seconds": round(seconds, 2),
+            "evaluated": cur["evaluated"],
+            "invalid": cur["invalid"],
+            "duplicates": cur["duplicates"],
+            "best_fitness": max(cur["fitness"]) if cur["fitness"] else None,
+            "median_fitness": float(np.median(cur["fitness"])) if cur["fitness"] else None,
+            "submitted": cur["submitted"],
+            "accepted": cur["accepted"],
+            "rejections": dict(cur["reasons"]),
+            "errors": cur["errors"],
+            "library_size": len(self.kb.active_factors()),
+            "portfolio_val_sharpe": pf["validation"]["sharpe"] if pf else None,
+            "operator_success": self.researcher.operator_summary(),
+            "trials_total": self.kb.n_trials,
+            "validation_trials": self.kb.n_validation_trials,
+        }
+
+    def _checkpoint(self, rounds_done: int, final: bool = False) -> None:
+        for a in self.agents:
+            self.kb.agent_state[a.name] = a.state()
+        if final:
+            self.kb.meta["rounds_total"] = self.round_offset + rounds_done
+        self.kb.save()
+
+    # ------------------------------------------------------------------
+    def evaluate_holdout(self) -> dict:
+        """One-time evaluation on the untouched test segment (counted)."""
+        full = self.full_panel
+        _, ectx, ev, bt = _eval_stack(full, self.cfg, self.cfg.cache_mb * 2**20)
+        seg = self.segments
+        keys = ("sharpe", "sharpe_gross", "ann_return", "ann_vol", "max_drawdown", "ic", "turnover", "n_days")
+        out: dict = {"factors": [], "portfolio": None, "segments": seg.as_dict(full.dates)}
+        for rec in self.kb.active_factors():
+            run = bt.run(factor_signal(ev, rec.expr))
+            out["factors"].append(
+                {
+                    "expr": rec.expr,
+                    "origin": rec.origin,
+                    "dsr": rec.dsr,
+                    **{f"{name}": {k: run.stats(getattr(seg, name))[k] for k in keys}
+                       for name in ("train", "validation", "test")},
+                }
+            )
+        if self.final_spec is not None:
+            run, w = portfolio_run(ev, bt, self.final_spec)
+            out["portfolio"] = {
+                "spec": self.final_spec.to_dict(),
+                **{name: {k: run.stats(getattr(seg, name))[k] for k in keys} for name in ("train", "validation", "test")},
+                "equity": {
+                    "dates": [str(d) for d in full.dates],
+                    "net": [None if not np.isfinite(x) else float(x) for x in run.pnl_net],
+                },
+            }
+        planted = full.quality.get("synthetic", {}).get("planted", {})
+        if planted and self.kb.active_factors():
+            out["planted_recovery"] = self._planted_recovery(ev, ectx, planted)
+        self.kb.meta["holdout_views"] = int(self.kb.meta.get("holdout_views", 0)) + 1
+        out["holdout_views"] = self.kb.meta["holdout_views"]
+        self.kb.save()
+        return out
+
+    def _planted_recovery(self, ev: Evaluator, ectx: EvalContext, planted: dict) -> dict:
+        res = {}
+        lib = [(r.expr, cs_rank(ectx, factor_signal(ev, r.expr))) for r in self.kb.active_factors()]
+        for name, expr in planted.items():
+            try:
+                p = cs_rank(ectx, ev.evaluate(parse(expr, ev.fields)))
+            except Exception:
+                continue
+            best = (0.0, None)
+            for e, s in lib:
+                c = float(np.nanmean(rowwise_corr(p, s)))
+                if abs(c) > abs(best[0]):
+                    best = (c, e)
+            res[name] = {"planted": expr, "best_match": best[1], "rank_corr": round(best[0], 3)}
+        return res

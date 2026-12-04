@@ -1,0 +1,211 @@
+"""Human-readable research report (Markdown) plus machine-readable JSON/CSV."""
+
+from __future__ import annotations
+
+import csv
+import json
+import math
+from collections import Counter
+from pathlib import Path
+
+from .memory import _clean_floats, atomic_write_json
+
+__all__ = ["write_report"]
+
+
+def _f(x, nd=2, pct=False) -> str:
+    if x is None or (isinstance(x, float) and not math.isfinite(x)):
+        return "–"
+    if pct:
+        return f"{100 * x:.{nd}f}%"
+    return f"{x:.{nd}f}"
+
+
+def _table(headers: list[str], rows: list[list[str]]) -> str:
+    out = ["| " + " | ".join(headers) + " |", "|" + "|".join("---" for _ in headers) + "|"]
+    out += ["| " + " | ".join(str(c) for c in r) + " |" for r in rows]
+    return "\n".join(out)
+
+
+def write_report(swarm, holdout: dict | None, out_dir: str | Path | None = None) -> Path:
+    out = Path(out_dir or swarm.state_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    cfg = swarm.cfg
+    kb = swarm.kb
+    panel = swarm.full_panel
+    hist = swarm.history
+    seg = swarm.segments.as_dict(panel.dates)
+    lines: list[str] = []
+    w = lines.append
+
+    w("# AlphaSwarm research report")
+    w("")
+    w(f"Run `{swarm.run_id}` · state `{swarm.state_dir}` · data fingerprint `{kb.meta.get('fingerprint')}`")
+    w("")
+    w("## Setup")
+    w("")
+    w(_table(
+        ["Item", "Value"],
+        [
+            ["Data source", cfg.data.source + (f" ({cfg.data.path})" if cfg.data.path else "")],
+            ["Assets / dates", f"{panel.N} / {panel.T} ({panel.dates[0]} → {panel.dates[-1]})"],
+            ["Avg tradable names", _f(float(swarm.ctx.universe.sum(axis=1).mean()), 0)],
+            ["Train", f"{seg['train'][0]} → {seg['train'][1]} ({seg['train'][2]} days)"],
+            ["Validation", f"{seg['validation'][0]} → {seg['validation'][1]} ({seg['validation'][2]} days)"],
+            ["Test (holdout)", f"{seg['test'][0]} → {seg['test'][1]} ({seg['test'][2]} days)"],
+            ["Execution", f"delay {cfg.backtest.delay} day(s), cost {cfg.backtest.cost_bps} bps per unit traded, "
+                          f"{cfg.backtest.neutralize}-neutral, dollar-neutral, gross 1"],
+            ["Critic", f"val Sharpe ≥ {cfg.critic.min_val_sharpe}, DSR ≥ {cfg.critic.min_dsr}, "
+                       f"max abs corr to library ≤ {cfg.critic.max_corr}, cost drag ≤ {cfg.critic.max_cost_drag:.0%}"],
+        ],
+    ))
+    w("")
+
+    if holdout and holdout.get("portfolio"):
+        p = holdout["portfolio"]
+        w("## Portfolio (combined library)")
+        w("")
+        w(f"Method `{p['spec']['method']}`, turnover half-life {p['spec']['halflife']} days, "
+          f"{len(p['spec']['factors'])} factors. Weights fitted on train + validation only.")
+        w("")
+        rows = []
+        for name in ("train", "validation", "test"):
+            s = p[name]
+            rows.append([name + (" (holdout)" if name == "test" else ""), _f(s["sharpe"]), _f(s["sharpe_gross"]),
+                         _f(s["ann_return"], 1, True), _f(s["ann_vol"], 1, True), _f(s["max_drawdown"], 1, True),
+                         _f(s["ic"], 4), _f(s["turnover"], 2)])
+        w(_table(["Segment", "Net Sharpe", "Gross Sharpe", "Ann. return", "Ann. vol", "Max DD", "IC", "Daily turnover"], rows))
+        w("")
+        views = holdout.get("holdout_views", 1)
+        if views > 1:
+            w(f"> **Warning:** the holdout has now been evaluated {views} times for this state directory. "
+              "Every look leaks information; treat the test numbers as optimistic.")
+            w("")
+
+    w("## Factor library")
+    w("")
+    facs = holdout["factors"] if holdout else []
+    if facs:
+        rows = []
+        for f in facs:
+            rows.append([f"`{f['expr']}`", f["origin"], _f(f["train"]["sharpe"]), _f(f["validation"]["sharpe"]),
+                         _f(f["test"]["sharpe"]), _f(f["dsr"], 3), _f(f["validation"]["ic"], 4),
+                         _f(f["validation"]["turnover"], 2)])
+        w(_table(["Expression", "Origin", "Train SR", "Val SR", "Test SR", "DSR", "Val IC", "Turnover"], rows))
+    else:
+        lib = kb.active_factors()
+        if lib:
+            rows = [[f"`{r.expr}`", r.origin, _f(r.train.get("sharpe")), _f(r.validation.get("sharpe")), _f(r.dsr, 3)]
+                    for r in lib]
+            w(_table(["Expression", "Origin", "Train SR", "Val SR", "DSR"], rows))
+        else:
+            w("No factor passed the critic. On a market without exploitable structure, that is the correct outcome.")
+    w("")
+    retired = [r for r in kb.library.values() if r.status == "retired"]
+    if retired:
+        w("Retired factors: " + "; ".join(f"`{r.expr}` ({r.retired_reason})" for r in retired))
+        w("")
+
+    if holdout and holdout.get("planted_recovery"):
+        w("## Planted-signal recovery (synthetic data)")
+        w("")
+        rows = [[k, f"`{v['planted']}`", f"`{v['best_match']}`", _f(v["rank_corr"], 3)]
+                for k, v in holdout["planted_recovery"].items()]
+        w(_table(["Planted signal", "True expression", "Closest library factor", "Avg rank corr"], rows))
+        w("")
+
+    w("## Research process")
+    w("")
+    n_eval = sum(h["evaluated"] for h in hist)
+    secs = sum(h["seconds"] for h in hist)
+    reasons = Counter()
+    for h in hist:
+        reasons.update(h.get("rejections", {}))
+    w(_table(
+        ["Metric", "Value"],
+        [
+            ["Rounds (this run / all runs)", f"{len(hist)} / {kb.meta.get('rounds_total', len(hist))}"],
+            ["Hypotheses evaluated (this run)", str(n_eval)],
+            ["Hypotheses in ledger (all runs)", str(kb.n_trials)],
+            ["Validation trials (all runs)", str(kb.n_validation_trials)],
+            ["Accepted this run", str(sum(h["accepted"] for h in hist))],
+            ["Throughput", f"{n_eval / secs:.1f} hypotheses/s" if secs else "–"],
+            ["Rejection reasons", ", ".join(f"{k}: {v}" for k, v in reasons.most_common()) or "–"],
+        ],
+    ))
+    w("")
+    if hist:
+        rows = [[h["round"], h["evaluated"], _f(h["best_fitness"]), h["submitted"], h["accepted"], h["library_size"],
+                 _f(h["portfolio_val_sharpe"]), _f(h["policy"]["submit_threshold"]), _f(h["policy"]["immigrant_frac"])]
+                for h in hist]
+        w("<details><summary>Round-by-round</summary>\n")
+        w(_table(["Round", "Evaluated", "Best fitness", "Submitted", "Accepted", "Library", "Portfolio val SR",
+                  "Submit bar", "Immigrants"], rows))
+        w("\n</details>")
+        w("")
+
+    w("## Self-improvement")
+    w("")
+    if swarm.meta.changes_log:
+        def fmt(v):
+            return f"{v:.3g}" if isinstance(v, float) else str(v)
+
+        rows = [[c["round"], ", ".join(f"{k}: {fmt(c['before'][k])} → {fmt(v)}" for k, v in c["changes"].items()),
+                 "; ".join(c["rationale"])] for c in swarm.meta.changes_log]
+        w("Policy changes made by the meta agent:")
+        w("")
+        w(_table(["Round", "Change", "Why"], rows))
+    else:
+        w("The meta agent made no policy changes this run.")
+    w("")
+    if hist:
+        first, last = hist[0]["operator_success"], hist[-1]["operator_success"]
+        rows = [[op, _f(first.get(op), 2), _f(last.get(op), 2)] for op in sorted(last, key=last.get, reverse=True)]
+        w("Variation-operator success rates learned by the research agent (posterior mean):")
+        w("")
+        w(_table(["Operator", "After round 1", "Now"], rows))
+        w("")
+    top = swarm.researcher.top_primitives(8)
+    w("Most-favoured primitives (grammar priors): " + ", ".join(f"`{k}` ×{v:.2f}" for k, v in top))
+    w("")
+
+    w("## Agent communication")
+    w("")
+    stats = swarm.bus.stats()
+    w(_table(["Topic", "Messages"], [[k, v] for k, v in sorted(stats["messages"].items())]))
+    w("")
+    w(f"Agent errors isolated by the bus: {stats['errors']}. Full audit trail: `messages.jsonl`.")
+    w("")
+    w("## Caveats")
+    w("")
+    w("- Backtests assume execution at the close after the signal with a flat cost per unit traded; "
+      "large books need an impact model and capacity analysis.")
+    w("- Delisting returns are not modelled (missing returns contribute zero).")
+    w("- Point-in-time correctness of extra data columns is the data provider's responsibility.")
+    w("- Statistical acceptance controls false discoveries; it cannot guarantee future performance.")
+    w("")
+
+    path = out / "report.md"
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+    summary = {
+        "run_id": swarm.run_id,
+        "segments": seg,
+        "history": hist,
+        "policy_changes": swarm.meta.changes_log,
+        "holdout": {k: v for k, v in (holdout or {}).items() if k != "portfolio"},
+        "portfolio": {k: v for k, v in ((holdout or {}).get("portfolio") or {}).items() if k != "equity"},
+        "bus": stats,
+    }
+    atomic_write_json(out / "summary.json", _clean_floats(json.loads(json.dumps(summary, default=str))))
+    if holdout and holdout.get("portfolio"):
+        eq = holdout["portfolio"]["equity"]
+        with open(out / "portfolio_returns.csv", "w", newline="", encoding="utf-8") as fh:
+            wr = csv.writer(fh)
+            wr.writerow(["date", "net_return", "segment"])
+            s = swarm.segments
+            for i, (d, r) in enumerate(zip(eq["dates"], eq["net"])):
+                segname = ("train" if i < s.train.stop else "validation" if s.validation.start <= i < s.validation.stop
+                           else "test" if i >= s.test.start else "embargo")
+                wr.writerow([d, "" if r is None else f"{r:.8f}", segname])
+    return path

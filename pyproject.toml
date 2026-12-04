@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "alphaswarm"
+version = "0.1.0"
+description = "Self-improving multi-agent system for systematic equity alpha research"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = ["numpy>=1.24", "pandas>=2.0"]
+
+[project.optional-dependencies]
+llm = ["anthropic>=0.70"]
+yahoo = ["yfinance>=0.2"]
+parquet = ["pyarrow>=14"]
+dev = ["pytest>=7"]
+
+[project.scripts]
+alphaswarm = "alphaswarm.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["alphaswarm*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

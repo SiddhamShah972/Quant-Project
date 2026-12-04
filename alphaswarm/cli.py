@@ -1,0 +1,255 @@
+"""Command-line interface: ``alphaswarm <command> ...`` (or ``python -m alphaswarm``)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import math
+import sys
+import time
+from pathlib import Path
+
+from .config import RunConfig
+
+log = logging.getLogger("alphaswarm")
+
+
+def _load_cfg(args) -> RunConfig:
+    cfg = RunConfig.load(args.config) if getattr(args, "config", None) else RunConfig()
+    if getattr(args, "state", None):
+        cfg.state_dir = args.state
+    if getattr(args, "data", None):
+        p = Path(args.data)
+        cfg.data.source = "parquet" if ".parquet" in p.suffixes else "csv"
+        cfg.data.path = str(p)
+    if getattr(args, "sectors", None):
+        cfg.data.sector_map = args.sectors
+    if getattr(args, "rounds", None) is not None:
+        cfg.search.rounds = args.rounds
+    if getattr(args, "seed", None) is not None:
+        cfg.search.seed = args.seed
+    if getattr(args, "llm", False):
+        cfg.llm.enabled = True
+    if getattr(args, "cost_bps", None) is not None:
+        cfg.backtest.cost_bps = args.cost_bps
+    return cfg
+
+
+def _panel_for(args, cfg: RunConfig):
+    from .orchestrator import load_panel
+
+    return load_panel(cfg.data)
+
+
+def _progress(s: dict) -> None:
+    bf = s["best_fitness"]
+    pv = s["portfolio_val_sharpe"]
+    print(
+        f"round {s['round']:>3} | {s['seconds']:5.1f}s | evaluated {s['evaluated']:>3} | "
+        f"best {('%.2f' % bf) if bf is not None else '  – '} | submitted {s['submitted']} "
+        f"accepted {s['accepted']} | library {s['library_size']:>2} | "
+        f"portfolio val SR {('%.2f' % pv) if pv is not None and math.isfinite(pv) else '–'}",
+        flush=True,
+    )
+
+
+def cmd_run(args) -> int:
+    from .orchestrator import Swarm
+    from .report import write_report
+
+    cfg = _load_cfg(args)
+    Path(cfg.state_dir).mkdir(parents=True, exist_ok=True)
+    cfg.save(Path(cfg.state_dir) / "config.json")
+    t0 = time.time()
+    swarm = Swarm(cfg)
+    print(f"data: {swarm.full_panel.N} assets x {swarm.full_panel.T} days | state: {cfg.state_dir}")
+    if swarm.retired_on_start:
+        print(f"retired on re-validation: {swarm.retired_on_start}")
+    swarm.run(progress=None if args.quiet else _progress)
+    holdout = None
+    if not args.no_holdout:
+        holdout = swarm.evaluate_holdout()
+    path = write_report(swarm, holdout)
+    print(f"\nlibrary: {len(swarm.kb.active_factors())} active factors")
+    for r in swarm.kb.active_factors():
+        print(f"  {r.expr}   (val SR {r.validation.get('sharpe', float('nan')):.2f}, DSR {r.dsr:.3f}, {r.origin})")
+    if holdout and holdout.get("portfolio"):
+        p = holdout["portfolio"]
+        print("portfolio net Sharpe  train {:.2f} | validation {:.2f} | test (holdout) {:.2f}".format(
+            p["train"]["sharpe"], p["validation"]["sharpe"], p["test"]["sharpe"]))
+    print(f"report: {path}   ({time.time() - t0:.0f}s)")
+    return 0
+
+
+def cmd_library(args) -> int:
+    from .memory import KnowledgeBase
+
+    kb = KnowledgeBase(args.state)
+    recs = list(kb.library.values()) if args.all else kb.active_factors()
+    if args.json:
+        print(json.dumps([r.to_dict() for r in recs], indent=2))
+        return 0
+    if not recs:
+        print("library is empty")
+    for r in recs:
+        tag = "" if r.status == "active" else f" [retired: {r.retired_reason}]"
+        print(f"{r.expr}\n    origin={r.origin} op={r.operator} round={r.round} "
+              f"trainSR={r.train.get('sharpe')} valSR={r.validation.get('sharpe')} DSR={r.dsr}{tag}")
+    print(f"\nledger: {kb.n_trials} hypotheses, {kb.n_validation_trials} validation trials, "
+          f"holdout viewed {kb.meta.get('holdout_views', 0)}x")
+    return 0
+
+
+def cmd_signals(args) -> int:
+    from .live import generate_targets
+
+    cfg = _load_cfg(args)
+    panel = _panel_for(args, cfg)
+    df = generate_targets(args.state, panel, capital=args.capital, as_of=args.as_of)
+    a = df.attrs
+    print(f"targets as of {a['as_of']} (execute at {a['execute']}): {a['n_long']} long / {a['n_short']} short, "
+          f"gross {a['gross']:.2f}, net {a['net']:+.3f}, turnover {a['turnover']:.2f}")
+    if args.out:
+        df.to_csv(args.out, index=False)
+        print(f"written to {args.out}")
+    else:
+        print(df.head(args.top).to_string(index=False))
+    return 0
+
+
+def cmd_health(args) -> int:
+    from .live import factor_health
+
+    cfg = _load_cfg(args)
+    panel = _panel_for(args, cfg)
+    df = factor_health(args.state, panel, window=args.window)
+    print(df.to_string(index=False) if len(df) else "library is empty")
+    broken = "status" in df and bool((df["status"] == "broken").any())
+    return 2 if broken else 0
+
+
+def cmd_evaluate(args) -> int:
+    from .analytics.backtest import make_segments
+    from .orchestrator import _eval_stack, load_panel
+    from .analytics.portfolio import factor_signal
+
+    cfg = _load_cfg(args)
+    panel = load_panel(cfg.data)
+    _, _, ev, bt = _eval_stack(panel, cfg, cfg.cache_mb * 2**20)
+    seg = make_segments(panel.T, cfg.split, cfg.backtest.delay)
+    for expr in args.expr:
+        run = bt.run(factor_signal(ev, expr))
+        print(expr)
+        for name in ("train", "validation", "test") if args.all_segments else ("train",):
+            st = run.stats(getattr(seg, name))
+            print(f"  {name:10s} net SR {st['sharpe']:6.2f} | gross {st['sharpe_gross']:6.2f} | IC {st['ic']:.4f} "
+                  f"| turnover {st['turnover']:.2f} | maxDD {st['max_drawdown']:.1%}")
+    if args.all_segments:
+        print("note: looking at validation/test outside the swarm spends their statistical value.")
+    return 0
+
+
+def cmd_init_config(args) -> int:
+    print(_to_toml(RunConfig().to_dict()))
+    return 0
+
+
+def _to_toml(d: dict, prefix: str = "") -> str:
+    scalars, tables = [], []
+    for k, v in d.items():
+        if isinstance(v, dict):
+            tables.append((k, v))
+        else:
+            scalars.append(f"{k} = {_toml_value(v)}")
+    out = []
+    if scalars:
+        if prefix:
+            out.append(f"[{prefix}]")
+        out.extend(scalars)
+        out.append("")
+    for k, v in tables:
+        out.append(_to_toml(v, f"{prefix}.{k}" if prefix else k))
+    return "\n".join(out)
+
+
+def _toml_value(v) -> str:
+    if v is None:
+        return '""  # unset'
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, (list, tuple)):
+        return "[" + ", ".join(_toml_value(x) for x in v) + "]"
+    return json.dumps(str(v))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    ap = argparse.ArgumentParser(prog="alphaswarm", description="Self-improving multi-agent alpha research")
+    ap.add_argument("-v", "--verbose", action="store_true")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    def data_args(p):
+        p.add_argument("--config", help="TOML/JSON config file")
+        p.add_argument("--data", help="CSV/Parquet long table (date,ticker,close,...); default: synthetic")
+        p.add_argument("--sectors", help="CSV mapping ticker -> sector")
+
+    p = sub.add_parser("run", help="run research rounds, evaluate the holdout, write a report")
+    data_args(p)
+    p.add_argument("--state", help="state directory (library, ledger, learned policy)")
+    p.add_argument("--rounds", type=int)
+    p.add_argument("--seed", type=int)
+    p.add_argument("--cost-bps", type=float)
+    p.add_argument("--llm", action="store_true", help="enable the Claude research agent")
+    p.add_argument("--no-holdout", action="store_true", help="skip the one-time test-set evaluation")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser("library", help="show the factor library")
+    p.add_argument("--state", required=True)
+    p.add_argument("--all", action="store_true", help="include retired factors")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_library)
+
+    p = sub.add_parser("signals", help="target positions for the latest date")
+    data_args(p)
+    p.add_argument("--state", required=True)
+    p.add_argument("--capital", type=float, default=1_000_000.0)
+    p.add_argument("--as-of", help="date (YYYY-MM-DD); default: last date in data")
+    p.add_argument("--out", help="write CSV here")
+    p.add_argument("--top", type=int, default=20)
+    p.set_defaults(fn=cmd_signals)
+
+    p = sub.add_parser("health", help="recent performance of library factors (exit 2 if any is broken)")
+    data_args(p)
+    p.add_argument("--state", required=True)
+    p.add_argument("--window", type=int, default=126)
+    p.set_defaults(fn=cmd_health)
+
+    p = sub.add_parser("evaluate", help="backtest expressions directly")
+    data_args(p)
+    p.add_argument("expr", nargs="+")
+    p.add_argument("--all-segments", action="store_true")
+    p.set_defaults(fn=cmd_evaluate)
+
+    p = sub.add_parser("init-config", help="print a default TOML config")
+    p.set_defaults(fn=cmd_init_config)
+    return ap
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(
+        level=logging.INFO if args.verbose else logging.WARNING,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    try:
+        return args.fn(args)
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":  # pragma: no cover
+    sys.exit(main())

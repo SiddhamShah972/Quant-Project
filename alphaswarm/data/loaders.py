@@ -1,0 +1,169 @@
+"""Load real market data into a :class:`MarketPanel`.
+
+Supported inputs
+----------------
+* Long ("tidy") tables: one row per (date, ticker) with at least ``close``.
+  CSV or Parquet. Optional columns: ``open, high, low, volume, vwap, sector``,
+  ``adj_close`` and any extra numeric columns (fundamentals, sentiment, your
+  own data), which automatically become fields the agents can use.
+* Yahoo Finance via ``yfinance`` (optional dependency) for quick experiments.
+
+Point-in-time responsibility: extra columns must be known *as of* their date
+(e.g. fundamentals stamped with the filing/availability date, not the fiscal
+period end). The engine guarantees no look-ahead in its own computations but
+cannot detect it inside vendor data.
+"""
+
+from __future__ import annotations
+
+import logging
+from pathlib import Path
+
+import numpy as np
+
+from .panel import DataQualityError, MarketPanel
+
+log = logging.getLogger(__name__)
+
+__all__ = ["from_long_frame", "load_table", "load_yfinance"]
+
+_ALIASES = {
+    "ticker": ("ticker", "symbol", "asset", "permno", "secid", "id", "instrument"),
+    "date": ("date", "datetime", "timestamp", "time", "trade_date"),
+    "adj_close": ("adj_close", "adj close", "adjclose", "adjusted_close", "close_adj"),
+    "sector": ("sector", "industry", "gics_sector", "group"),
+}
+
+
+def _normalise_columns(df):
+    df = df.rename(columns={c: str(c).strip().lower().replace(" ", "_") for c in df.columns})
+    for canon, names in _ALIASES.items():
+        if canon in df.columns:
+            continue
+        for n in names:
+            n = n.replace(" ", "_")
+            if n in df.columns:
+                df = df.rename(columns={n: canon})
+                break
+    return df
+
+
+def from_long_frame(df, sector_map: dict | None = None, max_abs_return: float = 0.8) -> MarketPanel:
+    """Build a cleaned panel from a long DataFrame."""
+    import pandas as pd
+
+    df = _normalise_columns(df.copy())
+    missing = {"date", "ticker"} - set(df.columns)
+    if missing:
+        raise DataQualityError(f"missing required column(s): {sorted(missing)}")
+    if "close" not in df.columns and "adj_close" not in df.columns:
+        raise DataQualityError("need a 'close' (or 'adj_close') column")
+
+    df["date"] = pd.to_datetime(df["date"], utc=False, errors="coerce")
+    if df["date"].dt.tz is not None:
+        df["date"] = df["date"].dt.tz_localize(None)
+    bad_dates = int(df["date"].isna().sum())
+    df = df.dropna(subset=["date"])
+    df["date"] = df["date"].dt.normalize()
+    df["ticker"] = df["ticker"].astype(str).str.strip()
+
+    dupes = int(df.duplicated(["date", "ticker"], keep="last").sum())
+    if dupes:
+        log.warning("dropping %d duplicate (date, ticker) rows (keeping the last)", dupes)
+        df = df.drop_duplicates(["date", "ticker"], keep="last")
+
+    # Adjust OHLC with the adjusted close when both are present.
+    if "adj_close" in df.columns:
+        if "close" in df.columns:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                factor = df["adj_close"] / df["close"]
+            for c in ("open", "high", "low", "vwap"):
+                if c in df.columns:
+                    df[c] = df[c] * factor
+            if "volume" in df.columns:
+                df["volume"] = df["volume"] / factor.replace(0, np.nan)
+        df["close"] = df["adj_close"]
+        df = df.drop(columns=["adj_close"])
+
+    sectors = None
+    if "sector" in df.columns:
+        last = df.sort_values("date").groupby("ticker")["sector"].last()
+        sectors = last.astype(str).to_dict()
+        df = df.drop(columns=["sector"])
+    if sector_map:
+        sectors = {**(sectors or {}), **{str(k): str(v) for k, v in sector_map.items()}}
+
+    value_cols = [c for c in df.columns if c not in ("date", "ticker")]
+    numeric = []
+    for c in value_cols:
+        col = pd.to_numeric(df[c], errors="coerce")
+        if col.notna().mean() > 0.5:
+            df[c] = col.astype(float)
+            numeric.append(c)
+        else:
+            log.info("ignoring non-numeric column %r", c)
+
+    df = df.sort_values(["date", "ticker"])
+    dates = np.array(sorted(df["date"].unique()), dtype="datetime64[D]")
+    assets = np.array(sorted(df["ticker"].unique()))
+    fields = {}
+    for c in numeric:
+        wide = df.pivot(index="date", columns="ticker", values=c).reindex(columns=assets)
+        fields[c] = wide.to_numpy(dtype=float)
+    groups = group_names = None
+    if sectors:
+        group_names = sorted(set(sectors.values()))
+        code = {g: i for i, g in enumerate(group_names)}
+        groups = np.array([code.get(sectors.get(a, ""), -1) for a in assets])
+
+    panel = MarketPanel(dates=dates, assets=assets, fields=fields, groups=groups, group_names=group_names)
+    panel.quality["unparseable_dates_dropped"] = bad_dates
+    panel.quality["duplicate_rows_dropped"] = dupes
+    return panel.clean(max_abs_return=max_abs_return)
+
+
+def load_table(path: str | Path, sector_map_path: str | Path | None = None, **kw) -> MarketPanel:
+    """Load a CSV / Parquet long table (``.csv``, ``.csv.gz``, ``.parquet``)."""
+    import pandas as pd
+
+    path = Path(path)
+    if not path.exists():
+        raise FileNotFoundError(path)
+    suffixes = "".join(path.suffixes).lower()
+    if ".parquet" in suffixes or ".pq" in suffixes:
+        df = pd.read_parquet(path)
+    else:
+        df = pd.read_csv(path)
+    sector_map = None
+    if sector_map_path:
+        sm = _normalise_columns(pd.read_csv(sector_map_path))
+        if not {"ticker", "sector"} <= set(sm.columns):
+            raise DataQualityError("sector map needs 'ticker' and 'sector' columns")
+        sector_map = dict(zip(sm["ticker"].astype(str), sm["sector"].astype(str)))
+    return from_long_frame(df, sector_map=sector_map, **kw)
+
+
+def load_yfinance(tickers: list[str], start: str, end: str | None = None, sector_map: dict | None = None) -> MarketPanel:
+    """Download daily bars from Yahoo Finance (requires ``pip install yfinance``).
+
+    Yahoo data is fine for prototyping but is survivorship-biased (only current
+    tickers) and occasionally wrong; use vendor data for production decisions.
+    """
+    try:
+        import yfinance as yf
+    except ImportError as exc:  # pragma: no cover - optional dependency
+        raise ImportError("pip install yfinance to use the yfinance loader") from exc
+    import pandas as pd
+
+    raw = yf.download(list(tickers), start=start, end=end, auto_adjust=True, progress=False, group_by="column")
+    if raw is None or raw.empty:
+        raise DataQualityError("yfinance returned no data (network blocked or bad tickers?)")
+    if isinstance(raw.columns, pd.MultiIndex):
+        long = raw.stack(level=1, future_stack=True).reset_index()
+        long.columns = ["date", "ticker"] + [str(c).lower() for c in long.columns[2:]]
+    else:  # single ticker
+        long = raw.reset_index()
+        long.columns = ["date"] + [str(c).lower() for c in long.columns[1:]]
+        long["ticker"] = tickers[0]
+    long = long.dropna(subset=["close"])
+    return from_long_frame(long, sector_map=sector_map)

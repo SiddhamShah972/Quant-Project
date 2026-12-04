@@ -1,0 +1,84 @@
+state_dir = "runs/default"
+cache_mb = 768
+
+[data]
+source = "synthetic"
+path = ""  # unset
+sector_map = ""  # unset
+tickers = []
+start = ""  # unset
+end = ""  # unset
+max_abs_return = 0.8
+
+[data.synthetic]
+n_assets = 300
+n_days = 2000
+n_sectors = 10
+seed = 0
+alpha_scale = 1.0
+ic_reversal = 0.03
+ic_low_volatility = 0.015
+ic_volume = 0.02
+ic_momentum = 0.012
+start = "2016-01-04"
+listing_churn = 0.15
+
+[universe]
+min_price = 1.0
+min_dollar_volume = 0.0
+adv_window = 20
+top_n = 0
+min_history = 20
+
+[split]
+train = 0.5
+validation = 0.3
+embargo = 10
+
+[backtest]
+delay = 1
+cost_bps = 5.0
+neutralize = "sector"
+min_assets = 20
+
+[search]
+rounds = 25
+batch_size = 48
+population = 120
+max_depth = 5
+max_size = 15
+windows = [3, 5, 10, 20, 40, 60]
+min_coverage = 0.5
+max_submissions_per_round = 3
+submit_threshold = 1.0
+complexity_penalty = 0.04
+novelty_penalty = 1.0
+workers = 1
+seed = 7
+
+[critic]
+min_val_sharpe = 0.75
+min_dsr = 0.9
+dsr_variance = "null"
+max_corr = 0.65
+max_cost_drag = 0.6
+min_decay_ratio = 0.25
+min_positive_quarters = 0.55
+min_val_days = 60
+replace_margin = 0.25
+max_library = 30
+
+[portfolio]
+methods = ["equal", "icir", "mvo"]
+halflives = [0, 2, 5]
+shrinkage = 0.5
+
+[llm]
+enabled = false
+model = "claude-opus-5-5"
+effort = "high"
+proposals_per_round = 6
+every_n_rounds = 2
+max_tokens = 16000
+use_fallbacks = true
+
