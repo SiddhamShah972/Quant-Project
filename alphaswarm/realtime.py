@@ -42,8 +42,8 @@ from .autopilot import _Lock, _f, _spark
 from .config import RunConfig
 from .data.panel import MarketPanel, UniverseConfig, universe_mask
 from .expr.evaluator import Evaluator
-from .expr.nodes import canonical, lookback, parse
-from .expr.ops import EvalContext, cs_rank, grp_demean
+from .expr.nodes import canonical, lookback, parse, rows_needed, strip_neg
+from .expr.ops import OPS, EvalContext, cs_rank, cs_zscore, grp_demean
 from .live import build_stack, health_table, spec_weights
 from .memory import FactorRecord, KnowledgeBase, atomic_write_json
 
@@ -160,6 +160,45 @@ def _row_weights(sig_row, uni_row, groups, sector: bool, min_assets: int) -> np.
     return w
 
 
+class TailEvaluator:
+    """Evaluates expressions only on the trailing rows their latest value depends on.
+
+    A cross-sectional operator at the top of a factor needs one row, a 20-bar
+    mean under it 20 rows, and so on (:func:`rows_needed`). Same values as a
+    full-window evaluation, a fraction of the work.
+    """
+
+    def __init__(self, fields: dict, universe: np.ndarray, groups, min_assets: int, need: dict):
+        self.fields, self.uni, self.groups, self.min_assets, self.need = fields, universe, groups, min_assets, need
+        self._cache: dict = {}
+        self._ctx: dict = {}
+
+    def ctx(self, rows: int) -> EvalContext:
+        c = self._ctx.get(rows)
+        if c is None:
+            c = self._ctx[rows] = EvalContext(universe=self.uni[-rows:], groups=self.groups, min_assets=self.min_assets)
+        return c
+
+    def evaluate(self, node) -> np.ndarray:
+        key = str(node)
+        hit = self._cache.get(key)
+        if hit is not None:
+            return hit
+        rows = self.need[key]
+        if node.is_leaf:
+            out = np.asarray(self.fields[node.op][-rows:], dtype=np.float64)
+        else:
+            spec = OPS[node.op]
+            extra = node.window if node.op in ("ts_delay", "ts_delta") else ((node.window - 1) if spec.has_window else 0)
+            n_in = rows + extra
+            args = [self.evaluate(c)[-n_in:] for c in node.children]
+            ctx = self.ctx(args[0].shape[0])
+            res = spec.fn(ctx, *args, node.window) if spec.has_window else spec.fn(ctx, *args)
+            out = np.asarray(res, dtype=np.float64)[-rows:]
+        self._cache[key] = out
+        return out
+
+
 class StreamingScorer:
     """Scores a deployed portfolio on the latest bar using only a trailing window."""
 
@@ -169,8 +208,16 @@ class StreamingScorer:
         self.ucfg = UniverseConfig(**spec_d.get("universe", {}))
         self.bcfg = BacktestConfig(**spec_d.get("backtest", {}))
         fields = set(history.fields)
-        self.lookback = max(lookback(canonical(parse(e, fields))) for e in self.spec.factors)
-        self.window = max(self.lookback + 2, self.ucfg.adv_window + 1, 3)
+        nodes = [canonical(parse(e, fields)) for e in self.spec.factors]
+        self.lookback = max(lookback(n) for n in nodes)
+        self.cores = [(strip_neg(n), -1.0 if n.op == "neg" else 1.0) for n in nodes]
+        self.need: dict = {}
+        for core, _ in self.cores:
+            rows_needed(core, 1, self.need)
+        # the universe's traded-value average needs adv_window rows of its own history, so the
+        # window reaches that far beyond the oldest row any operator reads: every row it touches
+        # gets exactly the batch universe (top-N and liquidity filters included)
+        self.window = max(self.lookback + 2, 3) + self.ucfg.adv_window
         self.sector = self.bcfg.neutralize == "sector" and history.groups is not None
         self.alpha = 1.0 - 0.5 ** (1.0 / self.spec.halflife) if self.spec.halflife > 0 else None
         self.cur: np.ndarray | None = None
@@ -178,6 +225,14 @@ class StreamingScorer:
         self.risk = self.spec.risk_config()
         self.model = None
         self.model_at = None  # the risk model reads returns from history directly: no wider factor window
+
+    @property
+    def bars_needed(self) -> int:
+        """Trailing bars of history this scorer reads: factor window, plus the risk model's when it is on."""
+        need = self.window
+        if risk_enabled(self.risk):
+            need = max(need, self.risk.model_window + self.risk.model_refresh)
+        return need
 
     def warm(self, history: GrowingPanel) -> None:
         """Initialise the turnover-smoothing state exactly as a full-history backtest would."""
@@ -187,6 +242,33 @@ class StreamingScorer:
         spec, _, _, ev, bt = build_stack(self.spec_d, panel)
         _, w = spec_weights(spec, ev, bt, overlay=False)  # smoothing state is pre-overlay
         self.cur = w[-1].copy()
+
+    def prime(self, history: GrowingPanel) -> None:
+        """Dry-run one score so the first live bar pays no first-call costs (kernels, caches); state is restored."""
+        cur = None if self.cur is None else self.cur.copy()
+        model, model_at = self.model, self.model_at
+        try:
+            self.score(history)
+        except Exception:  # priming is an optimisation only; a real error shows up on the live bar
+            log.debug("scorer priming failed", exc_info=True)
+        self.cur, self.model, self.model_at = cur, model, model_at
+
+    def _combine_last(self, ev: TailEvaluator, uni_last: np.ndarray) -> np.ndarray:
+        """Same as :func:`combine` for the latest bar: weighted mean of clipped cross-sectional z-scores."""
+        ctx1 = EvalContext(universe=uni_last, groups=self.groups, min_assets=self.bcfg.min_assets)
+        total = wsum = None
+        for (core, sign), w in zip(self.cores, self.spec.weights):
+            if w == 0:
+                continue
+            z = np.clip(cs_zscore(ctx1, sign * ev.evaluate(core)[-1:]), -3.0, 3.0)[0]
+            valid = np.isfinite(z)
+            part, cover = np.where(valid, z * w, 0.0), valid * abs(w)
+            total = part if total is None else total + part
+            wsum = cover if wsum is None else wsum + cover
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out = total / wsum
+        out[wsum == 0] = np.nan
+        return out
 
     def _overlay(self, w: np.ndarray, history: GrowingPanel) -> np.ndarray:
         rc = self.risk
@@ -207,9 +289,8 @@ class StreamingScorer:
         close = win["close"]
         prior = history.total_counts - np.isfinite(close).sum(axis=0)
         uni = universe_mask(close, win.get("volume"), self.ucfg, prior_counts=prior)
-        ectx = EvalContext(universe=uni, groups=self.groups, min_assets=self.bcfg.min_assets)
-        ev = Evaluator(win, ectx, cache_bytes=128 * 2**20)
-        sig = combine(ev, self.spec.factors, self.spec.weights)[-1]
+        ev = TailEvaluator(win, uni, self.groups, self.bcfg.min_assets, self.need)
+        sig = self._combine_last(ev, uni[-1:])
         target = _row_weights(sig, uni[-1], self.groups, self.sector, self.bcfg.min_assets)
         if self.alpha is None:
             return self._overlay(target, history), sig
@@ -397,7 +478,15 @@ class RealtimeEngine:
             self.scorer = None
             return
         self.scorer = StreamingScorer(spec, self.hist)
+        cap = self.hist.max_bars
+        # trimming keeps at least 3/4 of the cap, which must still cover what the scorer reads
+        need = -(-4 * self.scorer.bars_needed // 3) + 1
+        if cap and cap < need:
+            log.warning("realtime.max_history_bars=%d is too small for the deployed portfolio; keeping %d bars",
+                        cap, need)
+            self.hist.max_bars = need
         self.scorer.warm(self.hist)
+        self.scorer.prime(self.hist)
 
     def _deploy(self, action: str, spec: dict | None, reason: str, **extra) -> None:
         version = self.version() + 1
@@ -554,7 +643,7 @@ class RealtimeEngine:
                     "gross": float(np.abs(w).sum()), "net": float(w.sum()), "n_long": int((w > 0).sum()),
                     "n_short": int((w < 0).sum()), "turnover_vs_last_orders": turnover,
                     "risk_scale": float(self.state["risk"]["scale"])}
-        atomic_write_json(out / "latest_orders.json", manifest)
+        atomic_write_json(out / "latest_orders.json", manifest, compact=True)
         paper["last_orders"] = w.tolist()
         return {k: manifest[k] for k in ("n_long", "n_short", "gross", "turnover_vs_last_orders")}
 
@@ -686,7 +775,7 @@ class RealtimeEngine:
 
     def checkpoint(self) -> None:
         self.state["latency_ms"] = self.latency_stats()
-        atomic_write_json(self.state_dir / "realtime_state.json", self.state)
+        atomic_write_json(self.state_dir / "realtime_state.json", self.state, compact=True)
         if self._kb_dirty:
             self.kb.save()
             self._kb_dirty = False

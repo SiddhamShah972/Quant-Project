@@ -76,7 +76,10 @@ def _analytics_sections(w, holdout: dict) -> None:
         w("Rank IC of each factor against the return h bars after the first tradeable bar (validation segment). "
           "A short half-life needs fast trading; a long one can be smoothed to save costs.")
         w("")
-        rows = [[f"`{e}`"] + [_f(d["ic"][h], 4) for h in lags] + [_f(d["half_life"], 1)] for e, d in decs]
+        def hl(v):
+            return f"> {lags[-1]}" if v == float("inf") else _f(v, 1)
+
+        rows = [[f"`{e}`"] + [_f(d["ic"][h], 4) for h in lags] + [hl(d["half_life"])] for e, d in decs]
         w(_table(["Factor"] + [f"h={h}" for h in lags] + ["Half-life (bars)"], rows))
         w("")
 

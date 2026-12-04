@@ -18,10 +18,11 @@ AlphaSwarm automates the whole cycle with eleven cooperating agents and puts the
 
 * **Research swarm.** Generates and evolves hypotheses, tests them out-of-sample with multiple-testing control, and combines the survivors into a portfolio.
 * **Autopilot.** Ingests new data every cycle and retires factors that decay in live trading. It decides on its own when to research, deploys a new portfolio only if it beats the incumbent, writes orders, paper-trades them, and feeds what it learns back into research.
-* **Real-time engine.** Scores and trades every incoming bar in about 5 ms (bar in to orders out, 300 stocks), while research runs in a background process and hot-swaps better portfolios in without ever blocking a decision.
+* **Real-time engine.** Scores and trades every incoming bar in about 11 ms (bar in to orders out, 18-factor portfolio, 300 stocks), while research runs in a background process and hot-swaps better portfolios in without ever blocking a decision.
+* **Risk and capacity.** An optional risk overlay (statistical risk model, beta neutrality, position caps, volatility target) is applied identically in backtests, the autopilot and real time. Every report says how much capital the book can take before market impact halves its Sharpe, how much of its return is just known styles, and how fast its edge decays.
 * **Fast compute.** Compiled multicore kernels make research 3.7 to 5.5x faster than NumPy. An optional GPU backend switches on only after it proves itself correct and faster on your machine.
 
-**See it working:** open [`docs/how_it_works.html`](docs/how_it_works.html) in a browser for an animated map of the whole machine, the two speeds, the safeguards and the results.
+**See it working:** open [`docs/how_it_works.html`](docs/how_it_works.html) in a browser for an animated map of the whole machine, the two speeds, the safeguards and the results. To watch a running engine, `alphaswarm dashboard --state <dir>` serves a live dashboard (equity curve, latency, positions, factor library, agent events).
 
 On synthetic markets with planted alphas the loop finds them and trades them profitably, entirely on data it had never seen. On pure noise it **never deploys anything** (see [Validation](#validation)).
 
@@ -64,14 +65,33 @@ background process:             research swarm on a snapshot -> challenger -> ch
 
 | Step (300 stocks, 4-core machine) | Measured |
 |---|---|
-| Score one bar (3-factor portfolio) | 1.2 ms |
-| Bar in to orders out, median / p99 (14-factor portfolio, research running) | 5.4 ms / 10.3 ms |
+| Score one bar (3-factor portfolio, `alphaswarm bench`) | 0.6 ms |
+| Bar in to orders out, median / p99 / worst (18-factor portfolio, research every 20 bars) | 10.8 ms / 22.5 ms / 25 ms |
+| Housekeeping after the orders are out (checkpoint, monitoring) | about 3 ms |
 | Background research run | seconds to a minute, never on the decision path |
 
-* **Constant time per bar.** Every factor's look-back is computed in advance from its expression, so the scorer only reads a short trailing window. Its output is identical to a full-history backtest (tested, including turnover smoothing).
+* **Constant time per bar.** Every factor's look-back is computed in advance from its expression, so the scorer only reads a short trailing window, and each sub-expression is computed only on the rows the latest value depends on (a rank at the top of a factor needs one row, a 20-bar mean under it 20). Its output is identical to a full-history backtest (tested, including turnover smoothing, top-N liquidity universes and the risk overlay).
+* **No cold first bar.** A newly installed portfolio is scored once in a dry run, so the first live bar after a start or a hot-swap is as fast as the rest.
 * **Research never blocks trading.** It runs in a separate process that reads the knowledge base and returns what it found; the trading process merges it and stays the only writer. A research crash is logged and the next bar trades as usual. The live path is pinned to one core so research cannot slow it down.
 * **Bar sources:** `ReplayStream` (history at any pace), `DirectoryStream` (an inbox folder; one file per bar from a vendor job or a broker websocket bridge), `QueueStream` (push bars from Python). Minute bars work too: set `backtest.bars_per_year = 98280`.
 * **Outputs:** `outbox/latest_targets.csv` and `latest_orders.json` on every rebalance, a forward-only `track_record.csv`, and `realtime_report.md` with latency percentiles.
+
+## Risk, costs and capacity
+
+Set any of `risk.target_vol`, `risk.beta_neutral` or `risk.max_weight` and the portfolio agent attaches a risk overlay to every portfolio it builds. The same code runs in the holdout backtest, the autopilot's paper book and the real-time engine, so what was validated is what trades.
+
+| Piece | What it does |
+|---|---|
+| Statistical risk model | Rolling PCA on the last `model_window` bars of returns (factors, factor covariance, specific risk, market beta), re-estimated every `model_refresh` bars on a fixed schedule, using past data only |
+| Beta neutrality | Projects the book onto zero net exposure and zero beta to the equal-weighted market |
+| Position caps | Caps each name at `max_weight` of gross; names at the cap are pinned and the rest re-neutralised, so caps and neutrality hold together |
+| Volatility target | Scales gross so ex-ante volatility is `target_vol`, never above `max_gross` |
+| Market impact | Square-root law: trading a fraction `p` of a name's 20-day traded value costs `impact_coef × daily vol × sqrt(p)` on top of the fixed cost. Charged in backtests when `backtest.aum > 0` |
+| Capacity curve | Re-prices the book's actual trades at $1 M to $2.5 B and reports the AUM at which its holdout Sharpe halves |
+| Style attribution | Regresses returns on market, size, 12-1 momentum, short-term reversal and low-volatility portfolios built from the same data. Reports exposures, R² and residual alpha with a Newey-West t-statistic, for every factor and the book. `critic.max_style_r2` can reject factors that are mostly a known style |
+| Alpha decay | Rank IC of each factor against returns 1 to 20 bars ahead, and its half-life: how fast the edge fades and how fast you must trade |
+
+All of it appears in the research report under *Capacity*, *Style exposure and residual alpha* and *Alpha decay*.
 
 ## Speed and compute
 
@@ -147,8 +167,9 @@ All agents communicate only through publish/subscribe message buses. Every messa
 
 ```bash
 pip install -e ".[dev]"          # numpy, pandas, numba; extras: [fast] [llm] [yahoo] [parquet]
-pytest                           # 101 tests, ~70 s
+pytest                           # 118 tests
 alphaswarm bench                 # measure this machine: CPU backends, GPU if present, live latency
+alphaswarm dashboard --state runs/realtime   # live browser dashboard at http://127.0.0.1:8765
 
 # Real time: trade every bar, research in the background (replayed market, 20 bars/s)
 alphaswarm realtime --replay --replay-start 1500 --speed 20
@@ -188,6 +209,8 @@ alphaswarm init-config > my_config.toml
 | `research/cycle_*/report.md` | Full report of each research run |
 | `library.json`, `ledger.jsonl`, `agent_state.json`, `autopilot_state.json` | Knowledge base and loop state (resumable) |
 | `pipeline.jsonl`, `messages.jsonl` | Audit trails of every agent message |
+
+`alphaswarm dashboard --state DIR` reads these files and shows them in a browser, refreshing every 2 seconds. It is read-only and serves only its own page and a JSON endpoint; it binds to localhost by default, because it has no authentication. `--snapshot out.html` writes a self-contained copy to share instead.
 
 ### Data format
 
@@ -286,6 +309,11 @@ Its proposals pass through exactly the same evaluation and critic gates as every
 | `realtime.rebalance_threshold / live_threads / max_history_bars` | 0 / 1 / 0 | Trade filter, cores for the live path, memory cap |
 | `compute.cpu / gpu / gpu_dtype` | auto / auto / float32 | Compiled kernels when installed; GPU only if calibration passes |
 | `backtest.bars_per_year` | 252 | Annualisation (98,280 for 1-minute bars) |
+| `backtest.aum / impact_coef` | 0 / 0.1 | Capital for market-impact costs in backtests (0 = fixed costs only); square-root impact coefficient |
+| `risk.target_vol / max_gross` | 0 (off) / 4 | Volatility target and leverage cap |
+| `risk.beta_neutral / max_weight` | off / 0 (off) | Market-beta neutrality; per-name cap as a share of gross |
+| `risk.model_window / model_factors / model_refresh` | 252 / 5 / 21 | Statistical risk model |
+| `critic.max_style_r2` | 1.0 (off) | Reject factors whose returns known styles explain this well |
 
 ---
 
@@ -304,10 +332,12 @@ alphaswarm/
   bus.py, memory.py    message bus + audit log; knowledge base and sealed result store
   expr/                factor language: parser, canonical form, operators, cached evaluator, grammar,
                        kernels.py (compiled CPU), gpu.py (CUDA)
-docs/how_it_works.html animated visual explainer (open in a browser)
-  analytics/           backtester, metrics (PSR/DSR), portfolio construction
+  analytics/           backtester, metrics (PSR/DSR), portfolio construction, risk.py (risk model and
+                       overlay), attribution.py (market impact, capacity, styles, alpha decay)
   data/                panel, cleaning, point-in-time universe, loaders, synthetic market
+  dashboard.py         live browser dashboard for a state directory
   live.py, report.py, cli.py
+docs/how_it_works.html animated visual explainer (open in a browser)
 deploy/gcp/            Cloud Build config, VM start-up script, deploy and GPU-benchmark scripts
 Dockerfile, Dockerfile.gpu
 tests/                 operators vs pandas, kernels vs reference, GPU in the CUDA simulator, no-lookahead,
@@ -316,7 +346,7 @@ tests/                 operators vs pandas, kernels vs reference, GPU in the CUD
 
 ## Limitations
 
-* Daily close-to-close simulation with a flat cost model. Large books need a market-impact model, capacity limits and borrow costs for shorts. Paper trading assumes fills at the close.
+* Close-to-close simulation; paper trading assumes fills at the close. Market impact uses a standard square-root model with one coefficient for all names, not a model calibrated to your own fills. Borrow costs for shorts are not charged.
 * Orders are written to files for your OMS; there is no broker connection. Real-time latency is measured inside the engine, not including your data feed or OMS.
 * The GPU path is verified for correctness in a simulator but has not been timed on real GPU hardware here; the start-up calibration decides on your machine.
 * Delisting returns are not modelled, and sector membership is static.

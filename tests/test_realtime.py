@@ -65,6 +65,50 @@ def test_streaming_scorer_equals_batch_backtest(market, halflife):
     assert scorer.window < 120, "scoring cost must not grow with history"
 
 
+def test_streaming_cross_sectional_ops_see_the_batch_universe(market):
+    """A rank deep under time-series windows must rank within the same liquidity universe as the batch run.
+
+    The top-N universe needs ``adv_window`` bars of traded value, so the trailing window must reach far
+    enough back that every row a cross-sectional operator touches has its full liquidity history.
+    """
+    start = 500
+    spec_d = {"factors": ["ts_mean(ts_mean(cs_rank(ts_sum(returns, 5)), 30), 30)"], "weights": [1.0],
+              "method": "equal", "halflife": 0.0,
+              "universe": {"min_price": 1.0, "min_history": 30, "top_n": 60, "adv_window": 20},
+              "backtest": {"min_assets": 10}}
+    spec, _, _, ev, bt = build_stack(spec_d, market)
+    _, batch = spec_weights(spec, ev, bt)
+    hist = GrowingPanel(market.slice(0, start))
+    scorer = StreamingScorer(spec_d, hist)
+    fields = [k for k in market.fields if k != "returns"]
+    for t in range(start, start + 30):
+        hist.append(market.dates[t], {k: market.fields[k][t] for k in fields})
+        w, _ = scorer.score(hist)
+        np.testing.assert_allclose(w, batch[t], atol=1e-9, err_msg=f"bar {t}")
+
+
+def test_history_cap_never_starves_the_scorer(tmp_path, market):
+    """A memory cap smaller than what the deployed book reads is raised instead of silently truncating."""
+    cfg = RunConfig()
+    cfg.state_dir = str(tmp_path)
+    cfg.realtime.max_history_bars = 40
+    eng = RealtimeEngine(cfg, history=market.slice(0, 300))
+    try:
+        spec = spec_dict()
+        spec["risk"] = {"beta_neutral": True, "model_window": 120, "model_refresh": 10}
+        eng._install(spec)
+        need = eng.scorer.bars_needed
+        assert need >= 130 and eng.hist.max_bars > need
+        fields = [k for k in market.fields if k != "returns"]
+        for t in range(300, 500):
+            eng.hist.append(market.dates[t], {k: market.fields[k][t] for k in fields})
+            assert eng.hist.T >= need
+        w, _ = eng.scorer.score(eng.hist)
+        assert np.abs(w).sum() > 0 and abs(w.sum()) < 1e-9
+    finally:
+        eng.close()
+
+
 def rt_cfg(state_dir, async_research=False) -> RunConfig:
     cfg = RunConfig()
     cfg.state_dir = str(state_dir)

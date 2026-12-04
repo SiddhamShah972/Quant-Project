@@ -274,6 +274,21 @@ def cmd_realtime(args) -> int:
     return 0
 
 
+def cmd_dashboard(args) -> int:
+    from .dashboard import serve, snapshot
+
+    if not Path(args.state).exists():
+        raise FileNotFoundError(args.state)
+    if args.snapshot:
+        print(f"snapshot written to {snapshot(args.state, args.snapshot)}")
+        return 0
+    if args.host not in ("127.0.0.1", "localhost"):
+        print("warning: the dashboard has no authentication; anyone who can reach this address can read it",
+              file=sys.stderr)
+    serve(args.state, args.host, args.port)
+    return 0
+
+
 def cmd_bench(args) -> int:
     from .bench import run_bench
 
@@ -394,6 +409,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--llm", action="store_true")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(fn=cmd_realtime)
+
+    p = sub.add_parser("dashboard", help="live browser dashboard for a state directory")
+    p.add_argument("--state", required=True)
+    p.add_argument("--host", default="127.0.0.1")
+    p.add_argument("--port", type=int, default=8765)
+    p.add_argument("--snapshot", help="write a self-contained HTML file instead of serving")
+    p.set_defaults(fn=cmd_dashboard)
 
     p = sub.add_parser("bench", help="measure speed on this machine and recommend a compute backend")
     p.add_argument("--assets", type=int, default=300)

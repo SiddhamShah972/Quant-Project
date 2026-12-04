@@ -31,12 +31,18 @@ from .analytics.backtest import FactorRun, Segments
 __all__ = ["FactorRecord", "KnowledgeBase", "ResultStore", "atomic_write_json"]
 
 
-def atomic_write_json(path: Path, obj) -> None:
+def atomic_write_json(path: Path, obj, compact: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
+    # json.dumps (not json.dump) so the C encoder is used: json.dump streams through
+    # the pure-Python encoder and is ~10x slower, which matters on per-bar checkpoints
+    if compact:
+        text = json.dumps(obj, separators=(",", ":"), default=_default)
+    else:
+        text = json.dumps(obj, indent=2, default=_default)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name, suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(obj, fh, indent=2, default=_default)
+            fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp, path)

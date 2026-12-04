@@ -28,6 +28,7 @@ __all__ = [
     "is_degenerate",
     "leaf",
     "lookback",
+    "rows_needed",
 ]
 
 
@@ -328,3 +329,28 @@ def lookback(node: Node) -> int:
     if node.window is not None:
         return inner + node.window - 1
     return inner
+
+
+def rows_needed(node: Node, rows: int = 1, out: dict | None = None) -> dict:
+    """Trailing rows each sub-expression must be computed on for the last ``rows`` of ``node``.
+
+    Cross-sectional and element-wise operators need the same rows as their output;
+    a windowed operator needs ``d - 1`` more (``d`` more for delay/delta). Keyed by
+    the sub-expression's string; the maximum over all uses is kept.
+    """
+    out = {} if out is None else out
+    key = str(node)
+    if out.get(key, 0) >= rows:
+        return out
+    out[key] = rows
+    if node.is_leaf:
+        return out
+    if node.op in ("ts_delay", "ts_delta"):
+        child = rows + node.window
+    elif node.window is not None:
+        child = rows + node.window - 1
+    else:
+        child = rows
+    for c in node.children:
+        rows_needed(c, child, out)
+    return out
