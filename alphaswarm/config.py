@@ -121,6 +121,16 @@ class AlertsConfig:
 
 
 @dataclass
+class SecurityConfig:
+    """Integrity and secure defaults (see alphaswarm/security.py)."""
+
+    signing_key_env: str = "ALPHASWARM_SIGNING_KEY"  # HMAC key for orders and the audit log (>= 32 characters)
+    require_signing: bool = False  # refuse to start without a signing key
+    audit_log: bool = True  # hash-chained audit.log of orders, P&L rows, deployments and events
+    private_state: bool = True  # state directory readable by its owner only
+
+
+@dataclass
 class LLMConfig:
     enabled: bool = False
     model: str = "claude-opus-5-5"
@@ -207,6 +217,7 @@ class RunConfig:
     risk: RiskConfig = field(default_factory=RiskConfig)
     limits: LimitsConfig = field(default_factory=LimitsConfig)
     alerts: AlertsConfig = field(default_factory=AlertsConfig)
+    security: SecurityConfig = field(default_factory=SecurityConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
     realtime: RealtimeConfig = field(default_factory=RealtimeConfig)

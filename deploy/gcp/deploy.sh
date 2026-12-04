@@ -13,6 +13,8 @@
 #   NAME    VM name (alphaswarm-<mode>)
 #   WEBHOOK_SECRET  Secret Manager secret holding the alerts webhook URL (Slack, Teams, ...);
 #           create it first: printf '%s' "$URL" | gcloud secrets create alphaswarm-webhook --data-file=-
+#   SIGNING_SECRET  Secret Manager secret holding the order/audit signing key;
+#           create it first: alphaswarm keygen 2>/dev/null | tr -d '\n' | gcloud secrets create alphaswarm-signing --data-file=-
 #
 # Re-running the script rebuilds the image and restarts the VM with it; the data disk
 # (state, library, track record) is kept. The VM is stopped gracefully, so the engine
@@ -28,6 +30,7 @@ MACHINE="${MACHINE:-e2-standard-4}"
 DISK_GB="${DISK_GB:-50}"
 BUCKET="${BUCKET:-}"
 WEBHOOK_SECRET="${WEBHOOK_SECRET:-}"
+SIGNING_SECRET="${SIGNING_SECRET:-}"
 NAME="${NAME:-alphaswarm-$MODE}"
 REPO="${REPO:-alphaswarm}"
 SCHEDULE="${SCHEDULE:-Mon..Fri 22:30 UTC}"
@@ -73,17 +76,17 @@ if [[ -n "$BUCKET" ]]; then
   gcloud storage buckets add-iam-policy-binding "$BUCKET" --member "serviceAccount:$SA" \
     --role roles/storage.objectAdmin >/dev/null
 fi
-if [[ -n "$WEBHOOK_SECRET" ]]; then  # the VM may read this one secret, nothing else
+for secret in $WEBHOOK_SECRET $SIGNING_SECRET; do  # the VM may read these secrets, nothing else
   gcloud services enable secretmanager.googleapis.com
-  gcloud secrets add-iam-policy-binding "$WEBHOOK_SECRET" --member "serviceAccount:$SA" \
+  gcloud secrets add-iam-policy-binding "$secret" --member "serviceAccount:$SA" \
     --role roles/secretmanager.secretAccessor >/dev/null
-fi
+done
 
 gcloud compute disks describe "$NAME-data" --zone "$ZONE" >/dev/null 2>&1 ||
   gcloud compute disks create "$NAME-data" --zone "$ZONE" --size "${DISK_GB}GB" --type pd-balanced
 
 # '^|^' switches gcloud's list delimiter so values may contain commas and spaces
-METADATA="^|^alphaswarm-image=$IMAGE|alphaswarm-mode=$MODE|alphaswarm-args=$ARGS|alphaswarm-bucket=$BUCKET|alphaswarm-schedule=$SCHEDULE|alphaswarm-webhook-secret=$WEBHOOK_SECRET"
+METADATA="^|^alphaswarm-image=$IMAGE|alphaswarm-mode=$MODE|alphaswarm-args=$ARGS|alphaswarm-bucket=$BUCKET|alphaswarm-schedule=$SCHEDULE|alphaswarm-webhook-secret=$WEBHOOK_SECRET|alphaswarm-signing-secret=$SIGNING_SECRET"
 
 if gcloud compute instances describe "$NAME" --zone "$ZONE" >/dev/null 2>&1; then
   echo "==> updating $NAME: graceful stop, new metadata, start"

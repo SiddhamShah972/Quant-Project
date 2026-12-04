@@ -34,7 +34,7 @@ from typing import Callable, Iterable
 import numpy as np
 
 from .alerts import Alerter
-from .agents.operations import TRACK_FIELDS, decide_deployment, live_stats, prune_or_keep, read_track_record
+from .agents.operations import _AUDITED_ORDER_KEYS, TRACK_FIELDS, decide_deployment, format_track_row, live_stats, prune_or_keep, read_track_record
 from .analytics.backtest import BacktestConfig, borrow_cost
 from .analytics.metrics import set_periods_per_year
 from .analytics.portfolio import PortfolioSpec, combine
@@ -48,6 +48,7 @@ from .expr.ops import OPS, EvalContext, cs_rank, cs_zscore, grp_demean
 from .live import build_stack, health_table, spec_weights
 from .memory import FactorRecord, KnowledgeBase, atomic_write_json
 from .pretrade import apply_limits, kill_status, limits_enabled, trailing_adv
+from .security import AuditLog, load_key, seal_manifest, spec_digest
 
 log = logging.getLogger("alphaswarm.realtime")
 
@@ -441,7 +442,11 @@ class RealtimeEngine:
         self._lock.acquire()
         self.alerts = Alerter(cfg.alerts, self.state_dir, "realtime")
         self._started = False
+        self.audit = None
         try:
+            self.key = load_key(cfg.security)
+            if cfg.security.audit_log:
+                self.audit = AuditLog(self.state_dir / "audit.log", self.key)
             cfg.save(self.state_dir / "config.json")
             self.kb = KnowledgeBase(self.state_dir)
             path = self.state_dir / "realtime_state.json"
@@ -497,6 +502,9 @@ class RealtimeEngine:
         version = self.version() + 1
         ts = str(self.hist.last_ts)
         self.state["champions"].append({"version": version, "deployed_at": ts, "spec": spec, "reason": reason, **extra})
+        if self.audit is not None:
+            self.audit.append("deploy", {"version": version, "action": action, "deployed_at": ts,
+                                         "spec_sha256": spec_digest(spec), "spec": spec})
         self.kb.portfolio_spec = spec
         self._kb_dirty = True
         self._event(action, version=version, reason=reason, **extra)
@@ -506,6 +514,8 @@ class RealtimeEngine:
         ev = {"bar": self.state["bars"], "ts": str(self.hist.last_ts), "kind": kind, **kw}
         self.state["events"] = (self.state["events"] + [ev])[-500:]
         log.info("%s %s", kind, kw)
+        if self.audit is not None:
+            self.audit.append("event", ev)
         self.alerts.notify(kind, ev)
 
     # ---- bars -------------------------------------------------------------
@@ -659,8 +669,11 @@ class RealtimeEngine:
             self._track_writer = csv.DictWriter(self._track_fh, fieldnames=TRACK_FIELDS)
             if new:
                 self._track_writer.writeheader()
-        self._track_writer.writerow({k: (f"{v:.10f}" if isinstance(v, float) else v) for k, v in row.items()})
+        text = format_track_row(row)
+        self._track_writer.writerow(text)
         self._track_fh.flush()
+        if self.audit is not None:
+            self.audit.append("pnl", text)
 
     def _orders(self, w: np.ndarray, pre: dict | None = None) -> dict | None:
         paper = self.state["paper"]
@@ -691,7 +704,12 @@ class RealtimeEngine:
                     "risk_scale": float(self.state["risk"]["scale"])}
         if pre is not None:
             manifest["pretrade"] = {"status": pre["status"], "binding": pre["binding"]}
+        seq = int(self.state.get("orders_seq", 0)) + 1
+        manifest = seal_manifest(manifest, out / "latest_targets.csv", self.key, seq)
         atomic_write_json(out / "latest_orders.json", manifest, compact=True)
+        self.state["orders_seq"] = seq
+        if self.audit is not None:
+            self.audit.append("orders", {k: manifest.get(k) for k in _AUDITED_ORDER_KEYS})
         paper["last_orders"] = w.tolist()
         return {k: manifest[k] for k in ("n_long", "n_short", "gross", "turnover_vs_last_orders")}
 
@@ -870,6 +888,8 @@ class RealtimeEngine:
             if self._track_fh:
                 self._track_fh.close()
                 self._track_fh = None
+            if self.audit is not None:
+                self.audit.close()
             self._lock.release()
 
 

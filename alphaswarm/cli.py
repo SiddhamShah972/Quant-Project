@@ -267,6 +267,45 @@ def cmd_alert_test(args) -> int:
     return 1
 
 
+def cmd_verify(args) -> int:
+    from .config import SecurityConfig
+    from .security import load_key, verify_manifest, verify_state
+
+    if not args.state and not args.orders:
+        print("error: give --state DIR or --orders FILE", file=sys.stderr)
+        return 2
+    try:
+        key = load_key(SecurityConfig(signing_key_env=args.key_env))
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+    if args.orders:
+        problems = verify_manifest(args.orders, key, args.min_seq)
+        print("orders OK" if not problems else "\n".join(f"PROBLEM: {p}" for p in problems))
+        return 0 if not problems else 3
+    rep = verify_state(args.state, key)
+    sig = "signed (HMAC-SHA256)" if rep["keyed"] else "hash-chained, unsigned (no signing key was set)"
+    print(f"audit log        : {rep['entries']} entries, {sig}")
+    if rep.get("unsigned_prefix") and rep["keyed"]:
+        print(f"                   the first {rep['unsigned_prefix']} entries predate the signing key")
+    print(f"track record     : {rep['track_rows']} rows checked against the log")
+    for p in rep["problems"]:
+        print(f"PROBLEM: {p}")
+    print("integrity OK" if rep["ok"] else "INTEGRITY CHECK FAILED")
+    return 0 if rep["ok"] else 3
+
+
+def cmd_keygen(args) -> int:
+    import secrets
+
+    key = secrets.token_hex(32)
+    print(key)
+    print("\nSigning key (256 bits). Give it to the engine and to your OMS through the environment, never a file "
+          "in the state directory:\n  export ALPHASWARM_SIGNING_KEY=<key>\nOn Google Cloud store it in Secret Manager "
+          "and deploy with SIGNING_SECRET=<secret name>.", file=sys.stderr)
+    return 0
+
+
 def cmd_halt(args) -> int:
     from .pretrade import halt
 
@@ -500,6 +539,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--config")
     p.add_argument("--state")
     p.set_defaults(fn=cmd_alert_test)
+
+    p = sub.add_parser("verify", help="check the audit log, track record and orders have not been altered")
+    p.add_argument("--state", help="state directory to verify")
+    p.add_argument("--orders", help="verify only this order manifest (latest_orders.json), as an OMS would")
+    p.add_argument("--min-seq", type=int, help="with --orders: last sequence number already executed")
+    p.add_argument("--key-env", default="ALPHASWARM_SIGNING_KEY", help="environment variable holding the key")
+    p.set_defaults(fn=cmd_verify)
+
+    p = sub.add_parser("keygen", help="print a new random signing key")
+    p.set_defaults(fn=cmd_keygen)
 
     p = sub.add_parser("halt", help="kill switch: stop trading a book on its next bar or cycle")
     p.add_argument("--state", required=True)

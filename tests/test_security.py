@@ -89,3 +89,187 @@ def test_text_in_a_numeric_column_cannot_crash_the_engine(tmp_path):
         assert info["status"] == "ok" and np.isnan(eng.hist.fields["close"][eng.hist.T - 1][3])
     finally:
         eng.close()
+
+
+# ---------------------------------------------------------------------------
+# signed orders and the audit log
+# ---------------------------------------------------------------------------
+
+KEY = b"k" * 40
+
+
+def _orders(tmp_path, key=KEY, seq=7):
+    import json
+
+    from alphaswarm.security import seal_manifest
+
+    out = tmp_path / "outbox"
+    out.mkdir(exist_ok=True)
+    (out / "latest_targets.csv").write_text("ticker,weight\nAAA,0.5\nBBB,-0.5\n")
+    m = seal_manifest({"as_of": "2025-01-02", "gross": 1.0}, out / "latest_targets.csv", key, seq)
+    (out / "latest_orders.json").write_text(json.dumps(m))
+    return out / "latest_orders.json"
+
+
+def test_signed_orders_detect_tampering_forgery_and_replay(tmp_path):
+    import json
+
+    from alphaswarm.security import verify_manifest
+
+    path = _orders(tmp_path)
+    assert verify_manifest(path, KEY) == [] and verify_manifest(path, KEY, min_seq=6) == []
+    assert "replayed" in verify_manifest(path, KEY, min_seq=7)[0]
+    assert "bad signature" in verify_manifest(path, b"x" * 40)[0], "a different key is a forgery"
+    m = json.loads(path.read_text())
+    m["gross"] = 3.0  # someone edits the manifest
+    path.write_text(json.dumps(m))
+    assert any("bad signature" in p for p in verify_manifest(path, KEY))
+    path = _orders(tmp_path)
+    (path.parent / "latest_targets.csv").write_text("ticker,weight\nAAA,5.0\nBBB,-0.5\n")  # someone edits the orders
+    assert any("does not match" in p for p in verify_manifest(path, KEY))
+    unsigned = _orders(tmp_path, key=None)
+    assert verify_manifest(unsigned) == [] and "not signed" in verify_manifest(unsigned, KEY)[0]
+
+
+def test_audit_chain_detects_edits_deletions_and_downgrades(tmp_path):
+    import json
+
+    from alphaswarm.security import AuditLog, verify_audit
+
+    path = tmp_path / "audit.log"
+    a = AuditLog(path, KEY)
+    for i in range(5):
+        a.append("pnl", {"net": f"{0.001 * i:.10f}"})
+    a.close()
+    assert verify_audit(path, KEY)["ok"] and verify_audit(path, KEY)["entries"] == 5
+    assert not verify_audit(path)["ok"], "a signed log needs the key"
+    lines = path.read_text().splitlines()
+
+    def check(new_lines):
+        path.write_text("\n".join(new_lines) + "\n")
+        return verify_audit(path, KEY)
+
+    edited = json.loads(lines[2])
+    edited["data"]["net"] = "0.5000000000"
+    assert not check(lines[:2] + [json.dumps(edited)] + lines[3:])["ok"], "edited entry"
+    assert not check(lines[:2] + lines[3:])["ok"], "deleted entry"
+    assert not check([lines[1], lines[0]] + lines[2:])["ok"], "re-ordered entries"
+    # forge: rewrite the whole log without the key, as a consistent plain-hash chain
+    path.unlink()
+    forged = AuditLog(path, None)
+    for i in range(5):
+        forged.append("pnl", {"net": "0.9000000000"})
+    forged.close()
+    rep = verify_audit(path, KEY)
+    assert not rep["ok"] and "no entry is signed" in rep["problems"][-1]
+
+
+def test_audit_log_survives_a_torn_last_line(tmp_path):
+    from alphaswarm.security import AuditLog, verify_audit
+
+    path = tmp_path / "audit.log"
+    a = AuditLog(path, KEY)
+    a.append("event", {"kind": "x"})
+    a.close()
+    with open(path, "a") as fh:
+        fh.write('{"seq": 2, "half')  # crash mid-write
+    b = AuditLog(path, KEY)  # repairs: the half line was never a complete entry
+    b.append("event", {"kind": "y"})
+    b.close()
+    rep = verify_audit(path, KEY)
+    assert rep["ok"] and rep["entries"] == 2
+
+
+def _engine_cfg(tmp_path):
+    from alphaswarm.config import RunConfig
+
+    cfg = RunConfig()
+    cfg.state_dir = str(tmp_path)
+    cfg.realtime.research_every_bars = cfg.realtime.max_research_every_bars = 10**6
+    cfg.realtime.monitor_every_bars = 10**6
+    return cfg
+
+
+SPEC = {"factors": ["neg(ts_sum(returns, 5))"], "weights": [1.0], "method": "equal", "halflife": 0.0,
+        "universe": {"min_history": 30}, "backtest": {"min_assets": 10}}
+
+
+def test_realtime_engine_signs_orders_and_audits_its_track_record(tmp_path, monkeypatch):
+    import csv
+
+    from alphaswarm.cli import main
+    from alphaswarm.data.synthetic import SyntheticConfig, generate_market
+    from alphaswarm.realtime import RealtimeEngine
+    from alphaswarm.security import verify_manifest, verify_state
+    from alphaswarm.streams import ReplayStream
+
+    monkeypatch.setenv("ALPHASWARM_SIGNING_KEY", KEY.decode())
+    m = generate_market(SyntheticConfig(n_assets=60, n_days=500, seed=3))
+    eng = RealtimeEngine(_engine_cfg(tmp_path), history=m.slice(0, 450))
+    eng.state["research"]["every"] = 10**6
+    eng._deploy("promoted", SPEC, "test")
+    eng.run(ReplayStream(m, 450, stop=480))
+    rep = verify_state(tmp_path, KEY)
+    assert rep["ok"], rep["problems"]
+    assert rep["keyed"] and rep["track_rows"] > 20
+    assert verify_manifest(tmp_path / "outbox" / "latest_orders.json", KEY) == []
+    assert main(["verify", "--state", str(tmp_path)]) == 0
+
+    # resume: the chain continues across restarts
+    eng = RealtimeEngine(_engine_cfg(tmp_path), history=m.slice(0, 480))
+    eng.run(ReplayStream(m, 480, stop=490))
+    assert verify_state(tmp_path, KEY)["ok"]
+
+    # someone improves the track record by hand
+    track = tmp_path / "track_record.csv"
+    rows = list(csv.DictReader(open(track)))
+    rows[5]["net"] = "0.0500000000"
+    with open(track, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    rep = verify_state(tmp_path, KEY)
+    assert not rep["ok"] and any("row 6" in p for p in rep["problems"])
+    assert main(["verify", "--state", str(tmp_path)]) == 3
+
+
+def test_weak_or_missing_required_key_refuses_to_start(tmp_path, monkeypatch):
+    from alphaswarm.data.synthetic import SyntheticConfig, generate_market
+    from alphaswarm.realtime import RealtimeEngine
+
+    m = generate_market(SyntheticConfig(n_assets=40, n_days=300, seed=1))
+    monkeypatch.setenv("ALPHASWARM_SIGNING_KEY", "short")
+    with pytest.raises(ValueError, match="shorter"):
+        RealtimeEngine(_engine_cfg(tmp_path), history=m)
+    monkeypatch.delenv("ALPHASWARM_SIGNING_KEY")
+    cfg = _engine_cfg(tmp_path)
+    cfg.security.require_signing = True
+    with pytest.raises(ValueError, match="require_signing"):
+        RealtimeEngine(cfg, history=m)
+    RealtimeEngine(_engine_cfg(tmp_path), history=m).close()  # the lock was released on the failures
+
+
+def test_autopilot_signs_orders_and_audits(tmp_path, monkeypatch):
+    from alphaswarm.autopilot import Autopilot
+    from alphaswarm.data.synthetic import SyntheticConfig, generate_market
+    from alphaswarm.memory import FactorRecord
+    from alphaswarm.security import verify_state
+
+    monkeypatch.setenv("ALPHASWARM_SIGNING_KEY", KEY.decode())
+    m = generate_market(SyntheticConfig(n_assets=60, n_days=700, seed=4))
+    cfg = _engine_cfg(tmp_path)
+    a = cfg.autopilot
+    a.replay, a.replay_start_days, a.replay_step_days, a.target_library = True, 500, 20, 1
+    pilot = Autopilot(cfg, history=m)
+    try:
+        pilot.kb.add_factor(FactorRecord(expr=SPEC["factors"][0], key=SPEC["factors"][0], origin="t", operator="t",
+                                         round=0, run_id="t", train={}, validation={"sharpe": 1.0}, dsr=0.99))
+        pilot.state["research"].update(last_cycle=0, every=10**6)
+        pilot.state["champions"].append({"version": 1, "deployed_at": "0000", "spec": SPEC, "reason": "test"})
+        for _ in range(3):
+            pilot.run_cycle()
+    finally:
+        pilot.close()
+    rep = verify_state(tmp_path, KEY)
+    assert rep["ok"], rep["problems"]
+    assert rep["track_rows"] > 20 and rep["last_orders"]["signed"]

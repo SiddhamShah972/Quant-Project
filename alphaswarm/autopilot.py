@@ -24,6 +24,7 @@ from typing import Callable
 import numpy as np
 
 from .alerts import Alerter
+from .security import AuditLog, load_key
 from .agents.operations import (
     DataAgent,
     DeploymentAgent,
@@ -106,9 +107,12 @@ class Autopilot:
             self.feed = make_feed(cfg, history=history, loader=loader)
             self.feed.load_state(self.state.get("feed", {}))
             self.bus = MessageBus(self.state_dir / "pipeline.jsonl")
+            key = load_key(cfg.security)
             self.p = PipelineContext(cfg=cfg, kb=self.kb, feed=self.feed, state=self.state,
                                      state_dir=self.state_dir, llm_client=llm_client,
-                                     alerts=Alerter(cfg.alerts, self.state_dir, "autopilot"))
+                                     alerts=Alerter(cfg.alerts, self.state_dir, "autopilot"),
+                                     audit=AuditLog(self.state_dir / "audit.log", key) if cfg.security.audit_log
+                                     else None, signing_key=key)
             self.agents = [cls(self.bus, self.p) for cls in
                            (DataAgent, MonitorAgent, ResearchDirector, DeploymentAgent, ExecutionAgent)]
             self.cycle_log: list[dict] = []
@@ -198,6 +202,8 @@ class Autopilot:
         self.bus.close()
         if self.p.alerts is not None:
             self.p.alerts.close()
+        if self.p.audit is not None:
+            self.p.audit.close()
         self._lock.release()
 
     def __enter__(self):

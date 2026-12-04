@@ -7,6 +7,7 @@
 #   alphaswarm-bucket    optional gs://bucket for config, inbox, outbox and state backups
 #   alphaswarm-schedule  autopilot only: systemd OnCalendar expression
 #   alphaswarm-webhook-secret  optional Secret Manager secret holding the alerts webhook URL
+#   alphaswarm-signing-secret  optional Secret Manager secret holding the order/audit signing key
 # ALPHASWARM_DRY_RUN=1 writes the unit files to $ALPHASWARM_UNIT_DIR and touches nothing else (for tests).
 set -euo pipefail
 
@@ -23,6 +24,7 @@ ARGS="$(md alphaswarm-args)"
 BUCKET="$(md alphaswarm-bucket)"
 SCHEDULE="$(md alphaswarm-schedule)"
 WEBHOOK_SECRET="$(md alphaswarm-webhook-secret)"
+SIGNING_SECRET="$(md alphaswarm-signing-secret)"
 ENVFILE=/etc/alphaswarm.env
 DATA=/mnt/disks/alphaswarm
 DEV=/dev/disk/by-id/google-alphaswarm-data
@@ -51,15 +53,25 @@ if [[ "$DRY" != 1 ]]; then
   gcloud auth configure-docker "${IMAGE%%/*}" --quiet
   docker pull "$IMAGE"
 
-  # alerts webhook URL: read from Secret Manager at boot into a root-only file, never kept in
-  # instance metadata (which every project viewer can read)
+  # secrets (alerts webhook URL, signing key): read from Secret Manager at boot into a root-only
+  # file, never kept in instance metadata (which every project viewer can read)
   install -m 600 /dev/null "$ENVFILE"
-  if [[ -n "$WEBHOOK_SECRET" ]]; then
-    if url="$(gcloud secrets versions access latest --secret="$WEBHOOK_SECRET" 2>/dev/null)"; then
-      printf 'ALPHASWARM_WEBHOOK_URL=%s\n' "$url" > "$ENVFILE"
+  secret_env() {  # secret_env VAR SECRET_NAME
+    local value
+    if value="$(gcloud secrets versions access latest --secret="$2" 2>/dev/null)"; then
+      printf '%s=%s\n' "$1" "$value" >> "$ENVFILE"
     else
-      echo "alphaswarm: cannot read secret $WEBHOOK_SECRET; alerts go to alerts.jsonl only" >&2
+      echo "alphaswarm: cannot read secret $2 for $1" >&2
+      return 1
     fi
+  }
+  [[ -z "$WEBHOOK_SECRET" ]] || secret_env ALPHASWARM_WEBHOOK_URL "$WEBHOOK_SECRET" ||
+    echo "alphaswarm: alerts go to alerts.jsonl only" >&2
+  # without its signing key the engine would write unsigned orders: keep it stopped instead
+  if [[ -n "$SIGNING_SECRET" ]] && ! secret_env ALPHASWARM_SIGNING_KEY "$SIGNING_SECRET"; then
+    systemctl disable --now alphaswarm.service alphaswarm.timer 2>/dev/null || true
+    echo "alphaswarm: engine kept stopped until the signing key can be read" >&2
+    exit 1
   fi
 fi
 

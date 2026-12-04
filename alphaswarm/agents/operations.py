@@ -24,6 +24,7 @@ import gc
 import json
 import logging
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -42,6 +43,10 @@ from ..feeds import Feed, FeedExhausted
 from ..live import build_stack, health_table, spec_weights
 from ..memory import KnowledgeBase, atomic_write_json
 from ..pretrade import apply_limits, kill_status, trailing_adv
+from ..security import seal_manifest, spec_digest
+
+_AUDITED_ORDER_KEYS = ("seq", "as_of", "portfolio_version", "targets_file", "targets_sha256", "gross", "net",
+                       "n_long", "n_short", "signed", "signature")
 
 __all__ = [
     "PTopics",
@@ -61,6 +66,16 @@ log = logging.getLogger("alphaswarm.pipeline")
 
 TRACK_FIELDS = ["signal_date", "realized_date", "gross", "cost", "net", "turnover", "exposure", "n_long",
                 "n_short", "version", "scale"]
+
+
+def format_track_row(row: dict) -> dict:
+    """A track-record row exactly as it is written to (and read back from) track_record.csv."""
+    def fmt(v):
+        if v is None:
+            return ""
+        return f"{v:.10f}" if isinstance(v, float) else str(v)
+
+    return {k: fmt(row.get(k)) for k in TRACK_FIELDS}
 
 
 class PTopics:
@@ -111,6 +126,8 @@ class PipelineContext:
     cycle: int = 0
     info: dict = field(default_factory=dict)  # per-cycle scratchpad for the summary
     alerts: Any = None  # Alerter: notifies a person of important events
+    audit: Any = None  # AuditLog: tamper-evident record of orders, P&L, deployments and events
+    signing_key: Any = None  # bytes: signs order manifests and the audit log
 
     # ---- champion helpers -------------------------------------------------
     def champion(self) -> dict | None:
@@ -142,6 +159,8 @@ class PipelineContext:
     def event(self, kind: str, **kw) -> None:
         ev = {"cycle": self.cycle, "date": self.last_date if self.panel is not None else None, "kind": kind, **kw}
         self.state["events"] = (self.state["events"] + [ev])[-500:]
+        if self.audit is not None:
+            self.audit.append("event", ev)
         if self.alerts is not None:
             self.alerts.notify(kind, ev)
 
@@ -483,6 +502,9 @@ class DeploymentAgent(PipelineAgent):
             version = p.version() + 1
             p.state["champions"].append({"version": version, "deployed_at": p.last_date, "spec": spec,
                                          "reason": reason, **extra})
+            if p.audit is not None:
+                p.audit.append("deploy", {"version": version, "action": action, "deployed_at": p.last_date,
+                                          "spec_sha256": spec_digest(spec), "spec": spec})
             p.kb.portfolio_spec = spec
             p.event(action, version=version, reason=reason, **extra)
             self.publish(self._TOPIC[action], {"version": version, "reason": reason,
@@ -633,7 +655,10 @@ class ExecutionAgent(PipelineAgent):
                 if new:
                     wr.writeheader()
                 for row in out:
-                    wr.writerow({k: (f"{v:.10f}" if isinstance(v, float) else v) for k, v in row.items()})
+                    text = format_track_row(row)
+                    wr.writerow(text)
+                    if p.audit is not None:
+                        p.audit.append("pnl", text)
         return out
 
     def _oms_gross(self) -> float:
@@ -675,7 +700,9 @@ class ExecutionAgent(PipelineAgent):
         out.mkdir(parents=True, exist_ok=True)
         date = p.last_date
         df.to_csv(out / f"targets_{date}.csv", index=False)
-        df.to_csv(out / "latest_targets.csv", index=False)
+        tmp = out / ".latest_targets.csv.tmp"
+        df.to_csv(tmp, index=False)
+        os.replace(tmp, out / "latest_targets.csv")  # an OMS never reads a half-written file
         manifest = {
             "as_of": date,
             "execute": "next close" if p.cfg.backtest.delay >= 1 else "this close",
@@ -690,8 +717,13 @@ class ExecutionAgent(PipelineAgent):
             "file": f"targets_{date}.csv",
             "pretrade": {"status": pre["status"], "binding": pre["binding"]},
         }
+        seq = int(p.state.get("orders_seq", 0)) + 1
+        manifest = seal_manifest(manifest, out / "latest_targets.csv", p.signing_key, seq)
         atomic_write_json(out / "latest_orders.json", manifest)
+        p.state["orders_seq"] = seq
         p.state["paper"]["orders_gross"] = manifest["gross"]
+        if p.audit is not None:
+            p.audit.append("orders", {k: manifest.get(k) for k in _AUDITED_ORDER_KEYS})
         return manifest
 
 
