@@ -1,5 +1,5 @@
 state_dir = "runs/default"
-cache_mb = 768
+cache_mb = 512
 
 [data]
 source = "synthetic"
@@ -81,4 +81,25 @@ proposals_per_round = 6
 every_n_rounds = 2
 max_tokens = 16000
 use_fallbacks = true
+
+[autopilot]
+cycles = 0
+interval_minutes = 0.0
+lookback_days = 0
+replay = false
+replay_start_days = 1000
+replay_step_days = 5
+research_every = 5
+max_research_every = 40
+research_rounds = 8
+bootstrap_rounds = 20
+target_library = 5
+health_window = 126
+broken_sharpe = -1.0
+decay_patience = 3
+min_deploy_sharpe = 0.5
+switch_tolerance = 0.25
+max_drawdown = 0.1
+derisk_scale = 0.5
+capital = 1000000.0
 
