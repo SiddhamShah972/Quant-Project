@@ -251,11 +251,14 @@ if HAVE_NUMBA:
             return 0
         order = np.argsort(vals[:m])
         denom = max(m - 1, 1)
+        scale = 0.0
+        for q in range(m):
+            scale = max(scale, abs(vals[q]))
+        tol = 1e-12 * scale  # ties up to floating-point noise, as in the NumPy reference
         i = 0
         while i < m:
             k = i
-            vi = vals[order[i]]
-            while k + 1 < m and vals[order[k + 1]] == vi:
+            while k + 1 < m and vals[order[k + 1]] - vals[order[k]] <= tol:
                 k += 1
             r = (i + k) / 2.0 / denom - 0.5
             for q in range(i, k + 1):
@@ -463,24 +466,27 @@ def warmup() -> float:
 
     t0 = time.perf_counter()
     rng = np.random.default_rng(0)
-    x = rng.normal(size=(40, 12))
-    y = rng.normal(size=(40, 12))
     u = np.ones((40, 12), np.bool_)
     g = np.arange(12, dtype=np.int64) % 3
-    ts_sum(x, 5)
-    ts_moments(x, 5, False)
-    ts_moments(x, 5, True)
-    ts_corr(x, y, 5)
-    ts_rank(x, 5)
-    ts_extreme(x, 5, True)
-    ts_decay(x, 5)
-    for has_uni in (True, False):
-        uu = u
-        cs_rank(x, uu, has_uni, 3)
-        cs_moments(x, uu, has_uni, 3, 0)
-        cs_moments(x, uu, has_uni, 3, 1)
-        grp_demean(x, uu, has_uni, g, 3, 3)
-        backtest_core(x, uu, has_uni, g, 3, True, y, y, 3)
-        backtest_core(x, uu, has_uni, g, 1, False, y, y, 3)
-    smooth_weights(x, 0.3)
+    fw = rng.normal(size=(40, 12))
+    for writable in (True, False):  # evaluator results and fields are read-only at runtime
+        x = rng.normal(size=(40, 12))
+        y = rng.normal(size=(40, 12))
+        x.flags.writeable = writable
+        y.flags.writeable = writable
+        ts_sum(x, 5)
+        ts_moments(x, 5, False)
+        ts_moments(x, 5, True)
+        ts_corr(x, y, 5)
+        ts_rank(x, 5)
+        ts_extreme(x, 5, True)
+        ts_decay(x, 5)
+        for has_uni in (True, False):
+            cs_rank(x, u, has_uni, 3)
+            cs_moments(x, u, has_uni, 3, 0)
+            cs_moments(x, u, has_uni, 3, 1)
+            grp_demean(x, u, has_uni, g, 3, 3)
+            backtest_core(x, u, has_uni, g, 3, True, fw, fw, 3)
+            backtest_core(x, u, has_uni, g, 1, False, fw, fw, 3)
+        smooth_weights(x, 0.3)
     return time.perf_counter() - t0

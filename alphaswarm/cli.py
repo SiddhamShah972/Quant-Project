@@ -410,8 +410,27 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
+def _graceful_sigterm() -> None:
+    """Containers and cloud VMs stop processes with SIGTERM; treat it like Ctrl-C so the
+    engines checkpoint, write their reports and release their locks before exiting."""
+    import signal
+    import threading
+
+    if threading.current_thread() is not threading.main_thread():
+        return
+
+    def handler(signum, frame):
+        raise KeyboardInterrupt
+
+    try:
+        signal.signal(signal.SIGTERM, handler)
+    except (ValueError, OSError):  # pragma: no cover - restricted environments
+        pass
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    _graceful_sigterm()
     logging.basicConfig(
         level=logging.INFO if args.verbose else logging.WARNING,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",

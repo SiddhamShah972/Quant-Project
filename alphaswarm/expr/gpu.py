@@ -220,7 +220,18 @@ if HAVE_NUMBA_CUDA:
             cnt[t] = c
 
     @cuda.jit
-    def k_cs_rank(x, uni, has_uni, cnt, min_assets, out):
+    def k_row_scale(x, uni, has_uni, scale):
+        t = cuda.grid(1)
+        if t < x.shape[0]:
+            m = 0.0
+            for j in range(x.shape[1]):
+                v = x[t, j]
+                if not math.isnan(v) and (not has_uni or uni[t, j]):
+                    m = max(m, abs(v))
+            scale[t] = m
+
+    @cuda.jit
+    def k_cs_rank(x, uni, has_uni, cnt, scale, tie_eps, min_assets, out):
         t, i = cuda.grid(2)
         if t >= x.shape[0] or i >= x.shape[1]:
             return
@@ -229,14 +240,15 @@ if HAVE_NUMBA_CUDA:
         if math.isnan(v) or (has_uni and not uni[t, i]) or m < min_assets:
             out[t, i] = NAN
             return
+        tol = tie_eps * scale[t]  # ties up to floating-point noise, as on the CPU
         lt = 0
         eq = 0
         for j in range(x.shape[1]):
             u = x[t, j]
             if not math.isnan(u) and (not has_uni or uni[t, j]):
-                if u < v:
+                if u < v - tol:
                     lt += 1
-                elif u == v:
+                elif u <= v + tol:
                     eq += 1
         out[t, i] = (lt + (eq - 1) / 2.0) / max(m - 1, 1) - 0.5
 
@@ -432,8 +444,10 @@ def _cs_rank(dv: _Dev, x):
     T, N = dv.shape
     cnt = cuda.device_array(T, dtype=np.int64)
     k_row_count[_grid1(T)](x, dv.uni, dv.has_uni, cnt)
+    scale = cuda.device_array(T, dtype=np.float64)
+    k_row_scale[_grid1(T)](x, dv.uni, dv.has_uni, scale)
     out = dv.empty()
-    k_cs_rank[_grid(T, N)](x, dv.uni, dv.has_uni, cnt, dv.min_assets, out)
+    k_cs_rank[_grid(T, N)](x, dv.uni, dv.has_uni, cnt, scale, float(dv.tie_eps), dv.min_assets, out)
     return out, cnt
 
 

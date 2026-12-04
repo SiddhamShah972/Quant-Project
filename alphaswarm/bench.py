@@ -54,11 +54,9 @@ def run_bench(n_assets: int = 300, n_days: int = 2000, n_hypotheses: int = 30, b
             if ref is None:
                 ref, agree = pnls, True
             else:
-                # ranking strategies are discontinuous: two near-equal values may swap order on rounding
-                # noise, so compare P&L relative to its own scale rather than bit for bit
-                agree = all(np.array_equal(np.isnan(a), np.isnan(c)) and
-                            np.nanmax(np.abs(a - c), initial=0.0) <= 1e-3 * max(np.nanstd(a), 1e-12)
-                            for a, c in zip(ref, pnls))
+                from .expr.gpu import agreement
+
+                agree = agreement(ref, pnls)  # same definition as the GPU calibration
             results[b] = {"ms_per_hypothesis": 1000 * sec, "hypotheses_per_s": 1 / sec, "agrees": agree}
             log(f"  {b:6s}: {1000 * sec:8.1f} ms/hypothesis  ({1 / sec:6.1f}/s)  {'ok' if agree else 'MISMATCH'}")
     finally:

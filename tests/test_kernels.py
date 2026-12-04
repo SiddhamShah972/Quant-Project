@@ -146,3 +146,13 @@ def test_time_series_rank_is_robust_to_rounding_noise():
     for be in ("numpy", "numba"):
         with backend(be):
             same(ops.ts_rank(ctx, base, 20), ops.ts_rank(ctx, noisy, 20), 1e-12)
+
+
+def test_cross_sectional_rank_is_robust_to_rounding_noise():
+    rng = np.random.default_rng(4)
+    base = np.round(rng.normal(size=(30, 40)) * 3) * 1e8  # large values with exact ties
+    noisy = base * (1 + rng.choice([-1, 0, 1], size=base.shape) * 3e-16)
+    ctx = EvalContext(min_assets=5)
+    for be in ("numpy", "numba"):
+        with backend(be):
+            same(ops.cs_rank(ctx, base), ops.cs_rank(ctx, noisy), 1e-12)

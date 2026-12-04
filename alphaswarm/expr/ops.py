@@ -410,7 +410,11 @@ def cs_rank(ctx, x):
     cnt = valid.sum(axis=1, keepdims=True)
     s = np.take_along_axis(xf, order, axis=1)
     if N > 1:
-        eq = s[:, 1:] == s[:, :-1]
+        # values equal up to floating-point noise (relative to the row's magnitude) are ties,
+        # so ranks do not depend on summation order, library version or backend
+        scale = np.max(np.where(valid, np.abs(x), 0.0), axis=1, keepdims=True)
+        with np.errstate(invalid="ignore"):
+            eq = (s[:, 1:] - s[:, :-1]) <= _TIE_RTOL * scale
         eq &= np.arange(1, N) < cnt  # only ties between valid values
     else:
         eq = np.zeros((T, 0), bool)

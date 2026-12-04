@@ -1,0 +1,24 @@
+# GPU variant (NVIDIA): CUDA toolkit for numba's CUDA target + the same package.
+# Screening uses the GPU only if the start-up calibration finds it correct and faster.
+#   docker build -f Dockerfile.gpu -t alphaswarm-gpu .
+#   docker run --rm --gpus all alphaswarm-gpu bench --assets 1000 --days 2500
+FROM mirror.gcr.io/nvidia/cuda:12.6.3-devel-ubuntu24.04
+ENV DEBIAN_FRONTEND=noninteractive PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 \
+    NUMBA_CACHE_DIR=/opt/numba-cache CUDA_HOME=/usr/local/cuda VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH
+RUN --mount=type=secret,id=ca,required=false \
+    if [ -f /run/secrets/ca ]; then cp /run/secrets/ca /usr/local/share/ca-certificates/build-ca.crt; fi; \
+    apt-get update && apt-get install -y --no-install-recommends python3 python3-venv ca-certificates \
+ && rm -rf /var/lib/apt/lists/* && python3 -m venv /opt/venv
+WORKDIR /app
+COPY pyproject.toml README.md ./
+COPY alphaswarm ./alphaswarm
+RUN --mount=type=secret,id=ca,required=false \
+    if [ -f /run/secrets/ca ]; then export PIP_CERT=/run/secrets/ca; fi; \
+    pip install ".[fast,parquet]" \
+ && mkdir -p "$NUMBA_CACHE_DIR" \
+ && python -c "from alphaswarm.expr import kernels; kernels.warmup()" \
+ && mkdir -p /data
+WORKDIR /data
+VOLUME ["/data"]
+ENTRYPOINT ["alphaswarm"]
+CMD ["bench"]
