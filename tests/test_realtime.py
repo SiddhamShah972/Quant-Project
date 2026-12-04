@@ -256,3 +256,24 @@ def test_intraday_minute_bars(tmp_path):
     infos = eng.run(ReplayStream(intraday, 300, stop=330))
     assert all(i["status"] == "ok" for i in infos)
     assert eng.state["last_ts"].startswith("2026-03-02T")
+
+
+def test_paper_book_pays_borrow_on_its_shorts(tmp_path, market):
+    cfg = RunConfig()
+    cfg.state_dir = str(tmp_path)
+    cfg.realtime.research_every_bars = cfg.realtime.max_research_every_bars = 10**6
+    cfg.realtime.monitor_every_bars = 10**6
+    cfg.backtest.borrow_bps = 50.0
+    eng = RealtimeEngine(cfg, history=market.slice(0, 600))
+    try:
+        eng.state["research"]["every"] = 10**6
+        eng._deploy("promoted", spec_dict(), "test")
+        eng.run(ReplayStream(market, 600, stop=640))
+    finally:
+        eng.close()
+    rows = read_track_record(tmp_path)
+    assert len(rows) > 30
+    rate = 50.0 / 1e4 / 252
+    for r in rows:  # dollar-neutral book: the short side is half the gross
+        expect = r["turnover"] * cfg.backtest.cost_bps / 1e4 + r["exposure"] / 2 * rate
+        assert abs(r["cost"] - expect) < 1e-9

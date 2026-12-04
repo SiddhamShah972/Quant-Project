@@ -3,7 +3,8 @@
 A signal at the close of day ``t`` becomes a dollar-neutral, gross-1 portfolio
 (rank-weighted, optionally sector-neutral). With ``delay=1`` it trades at the
 next close, so the strategy is executable on end-of-day data. Transaction costs
-are charged on traded notional. All series are aligned on the *signal* date.
+are charged on traded notional, and stock-borrow fees on the short side for every
+bar it is held. All series are aligned on the *signal* date.
 """
 
 from __future__ import annotations
@@ -16,7 +17,8 @@ from ..expr import kernels as _K
 from ..expr.ops import EvalContext, _uni, cs_rank, get_backend, grp_demean
 from .metrics import finite, max_drawdown, periods_per_year, rowwise_corr, sharpe
 
-__all__ = ["BacktestConfig", "SplitConfig", "Segments", "make_segments", "FactorRun", "Backtester", "smooth_weights"]
+__all__ = ["BacktestConfig", "SplitConfig", "Segments", "make_segments", "FactorRun", "Backtester", "smooth_weights",
+           "borrow_cost", "borrow_per_bar"]
 
 
 @dataclass
@@ -28,6 +30,21 @@ class BacktestConfig:
     bars_per_year: float = 252  # annualisation: 252 for daily bars, 252*390 for 1-minute bars
     impact_coef: float = 0.1  # square-root market impact coefficient (capacity analysis; aum > 0)
     aum: float = 0.0  # capital: if > 0, portfolio backtests also charge market impact at this size
+    borrow_bps: float = 0.0  # annual stock-borrow fee on short notional, charged for every bar a short is held
+
+
+def borrow_per_bar(cfg: BacktestConfig) -> float:
+    """Borrow fee per bar per unit of short notional."""
+    return cfg.borrow_bps / 1e4 / cfg.bars_per_year if cfg.borrow_bps > 0 else 0.0
+
+
+def borrow_cost(w: np.ndarray, cfg: BacktestConfig) -> np.ndarray:
+    """Borrow fee of holding the short side of each row of ``w`` for one bar."""
+    w = np.atleast_2d(w)
+    rate = borrow_per_bar(cfg)
+    if rate == 0.0:
+        return np.zeros(w.shape[0])
+    return np.maximum(-np.nan_to_num(w), 0.0).sum(axis=1) * rate
 
 
 @dataclass
@@ -152,7 +169,8 @@ class Backtester:
         if weights is None and get_backend() == "numba":
             _, pnl, turnover, ic, cov, active = self._kernel(signal)
             ok = active & self._live_rows
-            cost = turnover * self.cfg.cost_bps / 1e4
+            # factor books are dollar-neutral with gross 1: the short side is exactly 0.5 when active
+            cost = turnover * self.cfg.cost_bps / 1e4 + 0.5 * borrow_per_bar(self.cfg)
             nan = np.nan
             return FactorRun(pnl_gross=np.where(ok, pnl, nan), cost=np.where(ok, cost, nan),
                              turnover=np.where(ok, turnover, nan), ic=np.where(ok, ic, nan), coverage=cov)
@@ -166,7 +184,7 @@ class Backtester:
         pnl = (w * fz).sum(axis=1)
         prev = np.vstack([np.zeros((1, w.shape[1])), w[:-1]])
         turnover = np.abs(w - prev).sum(axis=1)
-        cost = turnover * self.cfg.cost_bps / 1e4
+        cost = turnover * self.cfg.cost_bps / 1e4 + borrow_cost(w, self.cfg)
         ok = active & self._live_rows
         pnl = np.where(ok, pnl, np.nan)
         cost = np.where(ok, cost, np.nan)

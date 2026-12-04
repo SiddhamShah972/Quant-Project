@@ -572,7 +572,7 @@ class GpuBacktester:
         self.sector = cfg.neutralize == "sector" and self.dv.n_groups > 0
 
     def run(self, signal):
-        from ..analytics.backtest import FactorRun
+        from ..analytics.backtest import FactorRun, borrow_per_bar
 
         dv = self.dv
         T, N = dv.shape
@@ -591,7 +591,7 @@ class GpuBacktester:
         k_turnover[_grid1(T)](W, turn)
         pnl, ic, cov, turn = pnl.copy_to_host(), ic.copy_to_host(), cov.copy_to_host(), turn.copy_to_host()
         ok = active.copy_to_host().astype(bool) & self._live_rows
-        cost = turn * self.cfg.cost_bps / 1e4
+        cost = turn * self.cfg.cost_bps / 1e4 + 0.5 * borrow_per_bar(self.cfg)  # dollar-neutral, gross 1
         return FactorRun(pnl_gross=np.where(ok, pnl, np.nan), cost=np.where(ok, cost, np.nan),
                          turnover=np.where(ok, turn, np.nan), ic=np.where(ok, ic, np.nan), coverage=cov)
 

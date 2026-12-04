@@ -90,3 +90,31 @@ def test_streaming_book_with_risk_overlay_equals_batch(market, halflife):
 def test_apply_risk_is_a_no_op_when_disabled():
     W = np.random.default_rng(2).normal(size=(30, 10))
     assert apply_risk(W, np.zeros_like(W), RiskConfig()) is W
+
+
+def test_borrow_fees_charge_the_short_side_every_bar(market):
+    """Kernel, NumPy and custom-weight paths all charge borrow on the short notional held."""
+    from alphaswarm.analytics.backtest import BacktestConfig, Backtester, borrow_cost, borrow_per_bar
+    from alphaswarm.expr.ops import EvalContext, get_backend, set_backend, ts_sum
+
+    uni = np.isfinite(market.fields["close"])
+    ctx = EvalContext(universe=uni, groups=market.groups, min_assets=10)
+    sig = -ts_sum(ctx, market.fields["returns"], 5)
+    base, fee = BacktestConfig(min_assets=10), BacktestConfig(min_assets=10, borrow_bps=100.0)
+    rate = borrow_per_bar(fee)
+    assert rate == pytest.approx(0.01 / 252)
+    prev = get_backend()
+    for backend in ("numpy", "numba"):
+        set_backend(backend)
+        try:
+            a = Backtester(market.forward_returns(1), uni, ctx, base).run(sig)
+            b = Backtester(market.forward_returns(1), uni, ctx, fee).run(sig)
+        finally:
+            set_backend(prev)
+        ok = np.isfinite(a.cost)
+        assert ok.sum() > 100
+        np.testing.assert_allclose((b.cost - a.cost)[ok], 0.5 * rate, rtol=1e-9)  # dollar-neutral, gross 1
+        np.testing.assert_array_equal(a.pnl_gross[ok], b.pnl_gross[ok])
+    w = np.array([[0.5, -0.2, -0.3], [0.0, 0.0, 0.0], [-1.0, 2.0, -1.0]])
+    np.testing.assert_allclose(borrow_cost(w, fee), [0.5 * rate, 0.0, 2.0 * rate])
+    assert not borrow_cost(w, base).any()

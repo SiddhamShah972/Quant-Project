@@ -133,7 +133,8 @@ def write_report(swarm, holdout: dict | None, out_dir: str | Path | None = None)
             ["Validation", f"{seg['validation'][0]} → {seg['validation'][1]} ({seg['validation'][2]} days)"],
             ["Test (holdout)", f"{seg['test'][0]} → {seg['test'][1]} ({seg['test'][2]} days)"],
             ["Execution", f"delay {cfg.backtest.delay} day(s), cost {cfg.backtest.cost_bps} bps per unit traded, "
-                          f"{cfg.backtest.neutralize}-neutral, dollar-neutral, gross 1"],
+                          + (f"borrow {cfg.backtest.borrow_bps:g} bps a year on shorts, " if cfg.backtest.borrow_bps > 0
+                             else "") + f"{cfg.backtest.neutralize}-neutral, dollar-neutral, gross 1"],
             ["Compute", _compute_text(swarm)],
             ["Risk overlay", _risk_text(cfg.risk)],
             ["Critic", f"val Sharpe ≥ {cfg.critic.min_val_sharpe}, DSR ≥ {cfg.critic.min_dsr}, "

@@ -20,6 +20,7 @@ min_history = 60
 [backtest]
 delay = 1
 cost_bps = 8.0
+borrow_bps = 30.0               # annual stock-borrow fee on the short side
 neutralize = "sector"
 
 [autopilot]

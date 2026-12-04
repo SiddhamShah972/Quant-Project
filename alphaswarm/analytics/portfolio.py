@@ -116,9 +116,10 @@ def portfolio_run(ev: Evaluator, bt: Backtester, spec: PortfolioSpec) -> tuple[F
     run = bt.run(sig, weights=w)
     if bt.cfg.aum > 0:  # price the book's trades with market impact at the configured capital
         from .attribution import impact_costs, impact_inputs
+        from .backtest import borrow_cost
 
         adv, sigma = impact_inputs(ev)
-        cost = impact_costs(w, adv, sigma, bt.cfg.aum, bt.cfg.cost_bps, bt.cfg.impact_coef)
+        cost = impact_costs(w, adv, sigma, bt.cfg.aum, bt.cfg.cost_bps, bt.cfg.impact_coef) + borrow_cost(w, bt.cfg)
         run = FactorRun(run.pnl_gross, np.where(np.isfinite(run.pnl_gross), cost, np.nan), run.turnover, run.ic,
                         run.coverage)
     return run, w

@@ -30,7 +30,7 @@ from typing import Any
 
 import numpy as np
 
-from ..analytics.backtest import BacktestConfig, Backtester
+from ..analytics.backtest import BacktestConfig, Backtester, borrow_per_bar
 from ..analytics.metrics import max_drawdown, sharpe, summarize_returns
 from ..analytics.portfolio import PortfolioSpec
 from ..bus import Message, MessageBus
@@ -612,7 +612,8 @@ class ExecutionAgent(PipelineAgent):
             prev = paper["last_weights"]
             names = set(w) | set(prev)
             turnover = sum(abs(w.get(a, 0.0) - prev.get(a, 0.0)) for a in names)
-            cost = turnover * cost_bps / 1e4
+            short = sum(-x for x in w.values() if x < 0)
+            cost = turnover * cost_bps / 1e4 + short * borrow_per_bar(p.cfg.backtest)
             ch = p.champion_at(d)
             out.append({
                 "signal_date": d, "realized_date": dates[k], "gross": gross, "cost": cost, "net": gross - cost,

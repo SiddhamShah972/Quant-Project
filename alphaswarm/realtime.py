@@ -34,7 +34,7 @@ from typing import Callable, Iterable
 import numpy as np
 
 from .agents.operations import TRACK_FIELDS, decide_deployment, live_stats, prune_or_keep, read_track_record
-from .analytics.backtest import BacktestConfig
+from .analytics.backtest import BacktestConfig, borrow_cost
 from .analytics.metrics import set_periods_per_year
 from .analytics.portfolio import PortfolioSpec, combine
 from .analytics.risk import estimate_model, overlay_row, risk_enabled
@@ -631,7 +631,8 @@ class RealtimeEngine:
         r = self.hist.fields["returns"][self.hist.T - 1]
         gross = float(np.nansum(w * np.where(np.isfinite(r), r, 0.0)))
         turnover = float(np.abs(w - prev).sum())
-        cost = turnover * self.cfg.backtest.cost_bps / 1e4
+        # trading costs on the change, borrow on the short side held over the bar
+        cost = turnover * self.cfg.backtest.cost_bps / 1e4 + float(borrow_cost(w, self.cfg.backtest)[0])
         net = gross - cost
         self._write_track({"signal_date": key, "realized_date": str(self.hist.last_ts), "gross": gross, "cost": cost,
                            "net": net, "turnover": turnover, "exposure": float(np.abs(w).sum()),

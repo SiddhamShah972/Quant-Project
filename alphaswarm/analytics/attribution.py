@@ -70,21 +70,25 @@ def impact_costs(W: np.ndarray, adv: np.ndarray, sigma: np.ndarray, aum: float, 
 
 
 def capacity_curve(ev, W: np.ndarray, gross: np.ndarray, seg: slice, fixed_bps: float, eta: float = 0.1,
-                   aums=DEFAULT_AUMS) -> dict:
-    """Net Sharpe and return of the book as capital grows; capacity = AUM where Sharpe halves."""
+                   aums=DEFAULT_AUMS, borrow: np.ndarray | None = None) -> dict:
+    """Net Sharpe and return of the book as capital grows; capacity = AUM where Sharpe halves.
+
+    ``borrow``: per-bar borrow cost of the book, the same at every size.
+    """
     adv, sigma = impact_inputs(ev)
+    extra = 0.0 if borrow is None else np.asarray(borrow)
     base = None
     rows = []
     ann = periods_per_year()
     for aum in aums:
-        cost = impact_costs(W, adv, sigma, aum, fixed_bps, eta)
+        cost = impact_costs(W, adv, sigma, aum, fixed_bps, eta) + extra
         net = np.where(np.isfinite(gross), gross - cost, np.nan)[seg]
         sr = sharpe(net)
         f = finite(net)
         c = finite(np.where(np.isfinite(gross), cost, np.nan)[seg])
         rows.append({"aum": float(aum), "sharpe": sr, "ann_return": float(f.mean() * ann) if f.size else float("nan"),
                      "ann_cost": float(c.mean() * ann) if c.size else float("nan")})
-    zero = impact_costs(W, adv, sigma, 0.0, fixed_bps, eta)
+    zero = impact_costs(W, adv, sigma, 0.0, fixed_bps, eta) + extra
     base = sharpe(np.where(np.isfinite(gross), gross - zero, np.nan)[seg])
     cap = float("inf")
     if np.isfinite(base) and base > 0:

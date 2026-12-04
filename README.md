@@ -87,6 +87,7 @@ Set any of `risk.target_vol`, `risk.beta_neutral` or `risk.max_weight` and the p
 | Position caps | Caps each name at `max_weight` of gross; names at the cap are pinned and the rest re-neutralised, so caps and neutrality hold together |
 | Volatility target | Scales gross so ex-ante volatility is `target_vol`, never above `max_gross` |
 | Market impact | Square-root law: trading a fraction `p` of a name's 20-day traded value costs `impact_coef × daily vol × sqrt(p)` on top of the fixed cost. Charged in backtests when `backtest.aum > 0` |
+| Borrow fees | `backtest.borrow_bps` a year on the short side, charged for every bar a short is held, in research backtests, the capacity curve and both paper books |
 | Capacity curve | Re-prices the book's actual trades at $1 M to $2.5 B and reports the AUM at which its holdout Sharpe halves |
 | Style attribution | Regresses returns on market, size, 12-1 momentum, short-term reversal and low-volatility portfolios built from the same data. Reports exposures, R² and residual alpha with a Newey-West t-statistic, for every factor and the book. `critic.max_style_r2` can reject factors that are mostly a known style |
 | Alpha decay | Rank IC of each factor against returns 1 to 20 bars ahead, and its half-life: how fast the edge fades and how fast you must trade |
@@ -189,7 +190,7 @@ All agents communicate only through publish/subscribe message buses. Every messa
 
 ```bash
 pip install -e ".[dev]"          # numpy, pandas, numba; extras: [fast] [llm] [yahoo] [parquet]
-pytest                           # 124 tests
+pytest                           # 126 tests
 alphaswarm bench                 # measure this machine: CPU backends, GPU if present, live latency
 alphaswarm dashboard --state runs/realtime   # live browser dashboard at http://127.0.0.1:8765
 alphaswarm halt --state runs/realtime        # kill switch (see Pre-trade controls); alphaswarm resume to undo
@@ -334,6 +335,7 @@ Its proposals pass through exactly the same evaluation and critic gates as every
 | `compute.cpu / gpu / gpu_dtype` | auto / auto / float32 | Compiled kernels when installed; GPU only if calibration passes |
 | `backtest.bars_per_year` | 252 | Annualisation (98,280 for 1-minute bars) |
 | `backtest.aum / impact_coef` | 0 / 0.1 | Capital for market-impact costs in backtests (0 = fixed costs only); square-root impact coefficient |
+| `backtest.borrow_bps` | 0 | Annual stock-borrow fee on short notional (25 to 50 is typical for liquid large caps) |
 | `risk.target_vol / max_gross` | 0 (off) / 4 | Volatility target and leverage cap |
 | `risk.beta_neutral / max_weight` | off / 0 (off) | Market-beta neutrality; per-name cap as a share of gross |
 | `risk.model_window / model_factors / model_refresh` | 252 / 5 / 21 | Statistical risk model |
@@ -372,7 +374,7 @@ tests/                 operators vs pandas, kernels vs reference, GPU in the CUD
 
 ## Limitations
 
-* Close-to-close simulation; paper trading assumes fills at the close. Market impact uses a standard square-root model with one coefficient for all names, not a model calibrated to your own fills. Borrow costs for shorts are not charged.
+* Close-to-close simulation; paper trading assumes fills at the close. Market impact uses a standard square-root model with one coefficient for all names, not a model calibrated to your own fills. Borrow is one flat rate for every name; hard-to-borrow names and recalls are not modelled.
 * Orders are written to files for your OMS; there is no broker connection. Real-time latency is measured inside the engine, not including your data feed or OMS.
 * The GPU path is verified for correctness in a simulator but has not been timed on real GPU hardware here; the start-up calibration decides on your machine.
 * Delisting returns are not modelled, and sector membership is static.
