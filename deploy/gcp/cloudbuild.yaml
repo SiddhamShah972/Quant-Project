@@ -1,0 +1,13 @@
+# Cloud Build: build an AlphaSwarm image (the build runs the test suite) and push it.
+#   gcloud builds submit --config deploy/gcp/cloudbuild.yaml \
+#     --substitutions=_IMAGE=REGION-docker.pkg.dev/PROJECT/alphaswarm/alphaswarm:TAG,_DOCKERFILE=Dockerfile .
+steps:
+  - name: gcr.io/cloud-builders/docker
+    env: ["DOCKER_BUILDKIT=1"]
+    args: ["build", "-f", "${_DOCKERFILE}", "-t", "${_IMAGE}", "."]
+images: ["${_IMAGE}"]
+substitutions:
+  _DOCKERFILE: Dockerfile
+options:
+  machineType: E2_HIGHCPU_8
+timeout: 2400s

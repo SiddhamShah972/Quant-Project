@@ -86,6 +86,18 @@ background process:             research swarm on a snapshot -> challenger -> ch
 * **GPU (optional).** On consumer GPUs such as a laptop GTX 1650, screening runs in float32, because double precision there is 32x slower. At start-up the swarm times CPU against GPU on real hypotheses and checks the results agree. It uses the GPU only if it is correct and at least 1.3x faster, and the decision appears in every report. Validation, portfolio construction and trading always run in float64 on the CPU. To enable it, install the NVIDIA driver and CUDA Toolkit 12.x, then run `alphaswarm bench`: it reports whether the GPU is detected and what it gains. The kernels are verified in numba's CUDA simulator. They have not been timed on real GPU hardware in this repository, which is exactly what the calibration does on your machine.
 * Per-bar live scoring stays on the CPU: the work is too small for a GPU to pay off.
 
+## Deploy (Docker / Google Cloud)
+
+```bash
+docker build -t alphaswarm .                       # the build runs the full test suite
+docker run --rm alphaswarm bench
+docker run -d -v $PWD/data:/data alphaswarm realtime --config /data/config.toml --inbox /data/inbox --state /data/state
+PROJECT=my-project ./deploy/gcp/deploy.sh realtime # always-on VM with a persistent disk and Cloud Logging
+PROJECT=my-project ./deploy/gcp/bench_gpu.sh       # measure a T4 GPU for a few minutes, then delete it
+```
+
+`docker stop`, a VM shutdown or a Spot preemption sends SIGTERM. The engines treat it like Ctrl-C: they checkpoint, write their reports and release their locks, so a restart resumes where it stopped. See [`deploy/gcp/README.md`](deploy/gcp/README.md) for live data through a Cloud Storage bucket, scheduling, operations and costs.
+
 ## The research swarm
 
 ```mermaid
@@ -135,7 +147,7 @@ All agents communicate only through publish/subscribe message buses. Every messa
 
 ```bash
 pip install -e ".[dev]"          # numpy, pandas, numba; extras: [fast] [llm] [yahoo] [parquet]
-pytest                           # 100 tests, ~70 s
+pytest                           # 101 tests, ~70 s
 alphaswarm bench                 # measure this machine: CPU backends, GPU if present, live latency
 
 # Real time: trade every bar, research in the background (replayed market, 20 bars/s)
@@ -296,6 +308,8 @@ docs/how_it_works.html animated visual explainer (open in a browser)
   analytics/           backtester, metrics (PSR/DSR), portfolio construction
   data/                panel, cleaning, point-in-time universe, loaders, synthetic market
   live.py, report.py, cli.py
+deploy/gcp/            Cloud Build config, VM start-up script, deploy and GPU-benchmark scripts
+Dockerfile, Dockerfile.gpu
 tests/                 operators vs pandas, kernels vs reference, GPU in the CUDA simulator, no-lookahead,
                        streaming == batch, bus/memory, loaders, swarm, autopilot, real-time engine
 ```
