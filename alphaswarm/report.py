@@ -27,6 +27,21 @@ def _table(headers: list[str], rows: list[list[str]]) -> str:
     return "\n".join(out)
 
 
+def _risk_text(rc) -> str:
+    from .analytics.risk import risk_enabled
+
+    if not risk_enabled(rc):
+        return "off (dollar-neutral, gross 1)"
+    parts = []
+    if rc.target_vol > 0:
+        parts.append(f"target volatility {rc.target_vol:.0%} (max gross {rc.max_gross:g})")
+    if rc.beta_neutral:
+        parts.append("beta-neutral")
+    if rc.max_weight > 0:
+        parts.append(f"max {rc.max_weight:.1%} per name")
+    return ", ".join(parts) + f"; PCA risk model, {rc.model_factors} factors, {rc.model_window}-bar window"
+
+
 def _compute_text(swarm) -> str:
     c = getattr(swarm, "compute", None) or {}
     cpu = {"numba": "compiled multicore kernels (numba)", "numpy": "NumPy"}.get(c.get("cpu"), c.get("cpu", "?"))
@@ -63,6 +78,7 @@ def write_report(swarm, holdout: dict | None, out_dir: str | Path | None = None)
             ["Execution", f"delay {cfg.backtest.delay} day(s), cost {cfg.backtest.cost_bps} bps per unit traded, "
                           f"{cfg.backtest.neutralize}-neutral, dollar-neutral, gross 1"],
             ["Compute", _compute_text(swarm)],
+            ["Risk overlay", _risk_text(cfg.risk)],
             ["Critic", f"val Sharpe ≥ {cfg.critic.min_val_sharpe}, DSR ≥ {cfg.critic.min_dsr}, "
                        f"max abs corr to library ≤ {cfg.critic.max_corr}, cost drag ≤ {cfg.critic.max_cost_drag:.0%}"],
         ],

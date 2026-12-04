@@ -26,6 +26,12 @@ class PortfolioAgent(Agent):
         self.subscribe(Topics.LIBRARY_UPDATED, self.on_library_updated)
         self.current: dict | None = None
 
+    def _risk(self) -> dict | None:
+        from ..analytics.risk import risk_enabled
+
+        rc = self.ctx.cfg.risk
+        return dict(vars(rc)) if risk_enabled(rc) else None
+
     def _candidates(self):
         kb, store = self.ctx.kb, self.ctx.store
         recs = [r for r in kb.active_factors() if r.key in store]
@@ -40,7 +46,7 @@ class PortfolioAgent(Agent):
         for method in pcfg.methods:
             w = fit_weights(method, runs, fit, pcfg.shrinkage)
             for hl in pcfg.halflives:
-                spec = PortfolioSpec([r.expr for r in recs], list(w), method, float(hl))
+                spec = PortfolioSpec([r.expr for r in recs], list(w), method, float(hl), self._risk())
                 run, _ = portfolio_run(self.ctx.evaluator, self.ctx.backtester, spec)
                 st = run.stats(score)
                 s = st["sharpe"] if np.isfinite(st["sharpe"]) else -np.inf
@@ -86,4 +92,4 @@ class PortfolioAgent(Agent):
         seg = self.ctx.segments
         fit = slice(seg.train.start, seg.validation.stop)
         w = fit_weights(chosen.method, runs, fit, self.ctx.cfg.portfolio.shrinkage)
-        return PortfolioSpec([r.expr for r in recs], list(w), chosen.method, chosen.halflife)
+        return PortfolioSpec([r.expr for r in recs], list(w), chosen.method, chosen.halflife, self._risk())

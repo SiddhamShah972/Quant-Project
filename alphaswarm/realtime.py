@@ -37,6 +37,7 @@ from .agents.operations import TRACK_FIELDS, decide_deployment, live_stats, prun
 from .analytics.backtest import BacktestConfig
 from .analytics.metrics import set_periods_per_year
 from .analytics.portfolio import PortfolioSpec, combine
+from .analytics.risk import estimate_model, overlay_row, risk_enabled
 from .autopilot import _Lock, _f, _spark
 from .config import RunConfig
 from .data.panel import MarketPanel, UniverseConfig, universe_mask
@@ -174,6 +175,9 @@ class StreamingScorer:
         self.alpha = 1.0 - 0.5 ** (1.0 / self.spec.halflife) if self.spec.halflife > 0 else None
         self.cur: np.ndarray | None = None
         self.groups = history.groups
+        self.risk = self.spec.risk_config()
+        self.model = None
+        self.model_at = None  # the risk model reads returns from history directly: no wider factor window
 
     def warm(self, history: GrowingPanel) -> None:
         """Initialise the turnover-smoothing state exactly as a full-history backtest would."""
@@ -181,8 +185,22 @@ class StreamingScorer:
             return
         panel = history.to_panel()
         spec, _, _, ev, bt = build_stack(self.spec_d, panel)
-        _, w = spec_weights(spec, ev, bt)
+        _, w = spec_weights(spec, ev, bt, overlay=False)  # smoothing state is pre-overlay
         self.cur = w[-1].copy()
+
+    def _overlay(self, w: np.ndarray, history: GrowingPanel) -> np.ndarray:
+        rc = self.risk
+        if not risk_enabled(rc):
+            return w
+        a = history.bars_seen - 1  # absolute bar index: same refresh bars as the batch backtest
+        r = a - a % rc.model_refresh
+        if r >= rc.model_window - 1 and self.model_at != r:
+            end = history.T - 1 - (a - r)
+            lo = end - rc.model_window + 1
+            if lo >= 0:
+                self.model = estimate_model(history.fields["returns"][lo : end + 1], rc.model_factors)
+                self.model_at = r
+        return overlay_row(w, self.model, rc)
 
     def score(self, history: GrowingPanel) -> tuple[np.ndarray, np.ndarray]:
         win = history.window(self.window)
@@ -194,7 +212,7 @@ class StreamingScorer:
         sig = combine(ev, self.spec.factors, self.spec.weights)[-1]
         target = _row_weights(sig, uni[-1], self.groups, self.sector, self.bcfg.min_assets)
         if self.alpha is None:
-            return target, sig
+            return self._overlay(target, history), sig
         if self.cur is None:
             self.cur = np.zeros_like(target)
         if np.abs(target).sum() == 0:
@@ -203,7 +221,7 @@ class StreamingScorer:
             cur = (1 - self.alpha) * self.cur + self.alpha * target
             g = np.abs(cur).sum()
             self.cur = cur / g if g > 0 else cur
-        return self.cur.copy(), sig
+        return self._overlay(self.cur.copy(), history), sig
 
 
 # =============================================================================

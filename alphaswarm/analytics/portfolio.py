@@ -11,8 +11,9 @@ from ..expr.nodes import canonical, parse, strip_neg
 from ..expr.ops import cs_zscore
 from .backtest import Backtester, FactorRun, smooth_weights
 from .metrics import finite
+from .risk import apply_risk, risk_enabled
 
-__all__ = ["PortfolioSpec", "factor_signal", "combine", "fit_weights", "portfolio_run"]
+__all__ = ["PortfolioSpec", "factor_signal", "combine", "fit_weights", "book_weights", "portfolio_run"]
 
 
 @dataclass
@@ -21,14 +22,24 @@ class PortfolioSpec:
     weights: list[float]
     method: str
     halflife: float
+    risk: dict | None = None  # RiskConfig fields; None = gross-1 book without overlay
 
     def to_dict(self) -> dict:
-        return {"factors": self.factors, "weights": [float(w) for w in self.weights],
-                "method": self.method, "halflife": float(self.halflife)}
+        d = {"factors": self.factors, "weights": [float(w) for w in self.weights],
+             "method": self.method, "halflife": float(self.halflife)}
+        if self.risk:
+            d["risk"] = dict(self.risk)
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "PortfolioSpec":
-        return cls(list(d["factors"]), [float(w) for w in d["weights"]], d["method"], float(d["halflife"]))
+        return cls(list(d["factors"]), [float(w) for w in d["weights"]], d["method"], float(d["halflife"]),
+                   dict(d["risk"]) if d.get("risk") else None)
+
+    def risk_config(self):
+        from ..config import RiskConfig
+
+        return RiskConfig(**self.risk) if self.risk else None
 
 
 def factor_signal(ev: Evaluator, expr: str) -> np.ndarray:
@@ -88,8 +99,18 @@ def fit_weights(method: str, runs: list[FactorRun], fit: slice, shrinkage: float
     raise ValueError(f"unknown combination method {method!r}")
 
 
-def portfolio_run(ev: Evaluator, bt: Backtester, spec: PortfolioSpec) -> tuple[FactorRun, np.ndarray]:
+def book_weights(ev: Evaluator, bt: Backtester, spec: PortfolioSpec, overlay: bool = True):
+    """Combined signal and the book's weights: rank -> smoothing -> (risk overlay)."""
     sig = combine(ev, spec.factors, spec.weights)
     w, _ = bt.weights(sig)
     w = smooth_weights(w, spec.halflife)
+    rc = spec.risk_config()
+    if overlay and risk_enabled(rc):
+        cache = ev.__dict__.setdefault("_risk_models", {})  # the model depends on data only
+        w = apply_risk(w, ev.fields["returns"], rc, cache=cache)
+    return sig, w
+
+
+def portfolio_run(ev: Evaluator, bt: Backtester, spec: PortfolioSpec) -> tuple[FactorRun, np.ndarray]:
+    sig, w = book_weights(ev, bt, spec)
     return bt.run(sig, weights=w), w

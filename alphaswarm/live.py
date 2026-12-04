@@ -17,7 +17,7 @@ import numpy as np
 
 from .analytics.backtest import BacktestConfig, Backtester, smooth_weights
 from .analytics.metrics import finite, periods_per_year, sharpe
-from .analytics.portfolio import PortfolioSpec, combine, factor_signal
+from .analytics.portfolio import PortfolioSpec, book_weights, combine, factor_signal
 from .data.panel import MarketPanel, UniverseConfig, build_universe
 from .expr.evaluator import Evaluator
 from .expr.ops import EvalContext
@@ -45,11 +45,9 @@ def build_stack(spec_d: dict, panel: MarketPanel):
     return spec, bcfg, uni, ev, bt
 
 
-def spec_weights(spec: PortfolioSpec, ev: Evaluator, bt: Backtester):
-    """Combined signal and (smoothed, gross-1) target weights for every date."""
-    sig = combine(ev, spec.factors, spec.weights)
-    w, _ = bt.weights(sig)
-    return sig, smooth_weights(w, spec.halflife)
+def spec_weights(spec: PortfolioSpec, ev: Evaluator, bt: Backtester, overlay: bool = True):
+    """Combined signal and the book's target weights for every date (risk overlay included)."""
+    return book_weights(ev, bt, spec, overlay=overlay)
 
 
 def _stack(kb: KnowledgeBase, panel: MarketPanel):

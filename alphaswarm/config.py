@@ -21,6 +21,7 @@ __all__ = [
     "SearchConfig",
     "CriticConfig",
     "PortfolioConfig",
+    "RiskConfig",
     "LLMConfig",
     "AutopilotConfig",
     "RealtimeConfig",
@@ -77,6 +78,19 @@ class PortfolioConfig:
     methods: list[str] = field(default_factory=lambda: ["equal", "icir", "mvo"])
     halflives: list[float] = field(default_factory=lambda: [0, 2, 5])
     shrinkage: float = 0.5
+
+
+@dataclass
+class RiskConfig:
+    """Risk overlay applied to the deployed book in backtests, the autopilot and real time."""
+
+    target_vol: float = 0.0  # annualised ex-ante volatility target (e.g. 0.10); 0 = keep gross at 1
+    max_gross: float = 4.0  # leverage cap when volatility targeting
+    beta_neutral: bool = False  # remove exposure to the equal-weighted market
+    max_weight: float = 0.0  # per-name cap as a share of gross (e.g. 0.02); 0 = off
+    model_window: int = 252  # bars of returns for the statistical risk model
+    model_factors: int = 5  # PCA factors
+    model_refresh: int = 21  # re-estimate every N bars
 
 
 @dataclass
@@ -161,6 +175,7 @@ class RunConfig:
     search: SearchConfig = field(default_factory=SearchConfig)
     critic: CriticConfig = field(default_factory=CriticConfig)
     portfolio: PortfolioConfig = field(default_factory=PortfolioConfig)
+    risk: RiskConfig = field(default_factory=RiskConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
     realtime: RealtimeConfig = field(default_factory=RealtimeConfig)
