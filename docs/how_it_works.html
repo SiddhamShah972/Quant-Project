@@ -114,7 +114,7 @@ footer{font-size:13px;color:var(--muted)}
   </div>
   <div class="figs" aria-label="Key figures">
    <div><span class="fig-num">4.0</span><small>out-of-sample paper Sharpe over 1,249 days (synthetic market)</small></div>
-   <div><span class="fig-num">5.4 ms</span><small>bar in to orders out, median, 300 stocks</small></div>
+   <div><span class="fig-num">11 ms</span><small>bar in to orders out, median, 18-factor book, 300 stocks</small></div>
    <div><span class="fig-num">41/s</span><small>hypotheses backtested per second on 4 CPU cores</small></div>
    <div><span class="fig-num">0</span><small>factors accepted from pure noise (9,408 tested)</small></div>
   </div>
@@ -145,7 +145,7 @@ footer{font-size:13px;color:var(--muted)}
      <div><b id="cBars">0</b><span>bars traded</span></div>
      <div><b id="cHyp">0</b><span>hypotheses tested</span></div>
      <div><b id="cAcc">0</b><span>factors accepted</span></div>
-     <div><b id="cLat">5.4 ms</b><span>last decision</span></div>
+     <div><b id="cLat">10.8 ms</b><span>last decision</span></div>
     </div>
     <ul class="log" id="log" aria-label="Message log"></ul>
    </aside>
@@ -272,10 +272,10 @@ const N = {
  kb:{l:"Knowledge base",x:.50,y:.45,role:"Library, the ledger of every hypothesis ever tested, validation trials and all learned agent state, saved atomically.",in:"accepted factors, trials, agent state",out:"library and priors for every later run",learn:"Makes multiple-testing honest across runs and stops ideas being paid for twice."},
  portfolio:{l:"Portfolio agent",x:.67,y:.45,role:"Combines the library (equal, ICIR or shrunk mean-variance) with turnover smoothing, chosen on validation.",in:"library.updated",out:"challenger portfolio",learn:"Refits whenever the library changes."},
  deploy:{l:"Deployment",x:.90,y:.30,role:"Champion versus challenger: a new portfolio replaces the live one only if its holdout Sharpe clears the bar and is not worse.",in:"research results",out:"portfolio.promoted, kept, pruned or halted",learn:"Goes flat rather than trade a portfolio whose factors were all retired."},
- scorer:{l:"Streaming scorer",x:.34,y:.80,role:"Scores the deployed portfolio on the latest bar using only a bounded trailing window, identical to a full backtest.",in:"each bar, hot-swapped portfolios",out:"target weights",learn:"Constant time per bar, pinned to one core so research cannot slow it."},
- exec:{l:"Execution",x:.56,y:.80,role:"Writes dollar-neutral targets, books each position's P&L on later prices only, and keeps the out-of-sample track record.",in:"target weights, returns",out:"orders.generated, pnl.updated",learn:"Optional rebalance threshold skips trades smaller than it."},
- outbox:{l:"Orders",x:.76,y:.80,role:"latest_targets.csv and a JSON manifest for your order management system: weights, dollars, shares.",in:"orders.generated",out:"files for your OMS",learn:"Atomic writes: an OMS never reads a half-written file."},
- monitor:{l:"Monitor",x:.92,y:.80,role:"Tests every live factor against a haircut of its validated Sharpe and watches the paper book's drawdown.",in:"data.updated, paper P&L",out:"factor.retired, risk.update, research triggers",learn:"Retires broken factors at once and decaying ones after a patience period; halves exposure in drawdowns."}
+ scorer:{l:"Streaming scorer",x:.34,y:.80,role:"Scores the deployed portfolio on the latest bar, computing each sub-expression only on the rows its latest value needs, then applies the risk overlay (beta neutrality, position caps, volatility target). Identical to a full backtest.",in:"each bar, hot-swapped portfolios",out:"target weights",learn:"Constant time per bar, pinned to one core so research cannot slow it."},
+ exec:{l:"Execution",x:.56,y:.80,role:"Runs the pre-trade controls (kill switch; position, gross, participation and turnover limits), writes the orders, and books each position's P&L on later prices only, net of trading and borrow costs.",in:"target weights, returns",out:"orders.generated, pnl.updated",learn:"Optional rebalance threshold skips trades smaller than it."},
+ outbox:{l:"Orders",x:.76,y:.80,role:"latest_targets.csv and a JSON manifest for your order management system: weights, dollars, shares, and which limits bound.",in:"orders.generated",out:"files for your OMS",learn:"Atomic writes, so an OMS never reads a half-written file. A book that goes flat always sends closing orders."},
+ monitor:{l:"Monitor",x:.92,y:.80,role:"Tests every live factor against a haircut of its validated Sharpe, watches the paper book's drawdown, and alerts a person (webhook) when it retires, de-risks or halts anything.",in:"data.updated, paper P&L",out:"factor.retired, risk.update, research triggers",learn:"Retires broken factors at once and decaying ones after a patience period; halves exposure in drawdowns."}
 };
 const BUSY = .30;
 const ROUTES = {
@@ -364,7 +364,7 @@ function research(retire) {
  }
 }
 function bar() {
- bars++; const lat = Math.max(2.8, 5.4 + (Math.random() - .45) * 3.2);
+ bars++; const lat = Math.max(7.5, 10.8 + (Math.random() - .45) * 6);
  $("#cLat").textContent = lat.toFixed(1) + " ms";
  send(ROUTES.bars, "d", 0, () => pulse("data"));
  send(ROUTES.fast, "o", .25, () => { pulse("outbox"); if (bars % 3 === 0) log("orders.generated", `${110 + Math.floor(Math.random() * 9)} long / ${108 + Math.floor(Math.random() * 9)} short in ${lat.toFixed(1)} ms`); });
@@ -399,7 +399,7 @@ $("#play").addEventListener("click", () => { playing = !playing; $("#play").text
 $("#burst").addEventListener("click", () => { if (!playing) { playing = true; $("#play").textContent = "Pause"; } research(false); });
 
 /* ---------- latency ruler (log scale, 1 ms .. 1 hour) ---------- */
-const RU = [["Score one bar (3 factors)", 1.2, 0], ["Bar in → orders out, median", 5.4, 0], ["Bar in → orders out, p99", 10.3, 0], ["Housekeeping after orders, median", 3.0, 0], ["Background research run", 15000, 1], ["Next 1-minute bar arrives", 60000, 1]];
+const RU = [["Score one bar (3 factors)", 0.6, 0], ["Bar in → orders out, median (18 factors)", 10.8, 0], ["Bar in → orders out, p99", 22.5, 0], ["Housekeeping after orders, median", 3.0, 0], ["Background research run", 15000, 1], ["Next 1-minute bar arrives", 60000, 1]];
 const lg = v => Math.log10(v) / Math.log10(3.6e6);
 $("#ruler").innerHTML = RU.map(([t, v, slow]) => { const w = Math.max(1.5, lg(v) * 100); const label = v >= 1000 ? (v >= 60000 ? v / 60000 + " min" : v / 1000 + " s") : v + " ms";
  return `<div class="rrow"><span>${t}</span><div class="rbar"><span class="${slow ? "slow" : ""}" style="width:${w}%"></span><em style="left:calc(${Math.min(w, 82)}% + 8px)">${label}</em></div></div>`; }).join("");
@@ -480,7 +480,7 @@ chart(spEl, (w, h) => {
 /* ---------- agents & commands ---------- */
 const AG = [["Researcher","evolves factor expressions and learns which operators work"],["LLM researcher","optional Claude agent proposing economically motivated factors"],["Evaluator","backtests on training data only, after costs"],["Critic","validates with a deflated Sharpe test; sole reader of validation data"],["Portfolio","combines the library into one book with turnover control"],["Meta","re-tunes the search from all bus traffic, with written reasons"],["Data","ingests bars, rejects stale or incomplete ones"],["Monitor","statistical decay tests, retirements, drawdown de-risking"],["Research director","decides when research runs; backs off when it finds nothing"],["Deployment","champion versus challenger; prunes or halts dead portfolios"],["Execution","orders for your OMS and a forward-only paper track record"]];
 $("#agents").innerHTML = AG.map(([a, b]) => `<div><b>${a}</b><p>${b}</p></div>`).join("");
-const CM = ["pip install -e \".[dev]\"\nalphaswarm bench", "alphaswarm realtime --replay --replay-start 1500 --speed 20", "alphaswarm realtime --config my.toml --inbox data/inbox", "alphaswarm autopilot --config examples/autopilot_replay.toml"];
+const CM = ["pip install -e \".[dev]\"\nalphaswarm bench", "alphaswarm realtime --replay --replay-start 1500 --speed 20", "alphaswarm realtime --config my.toml --inbox data/inbox", "alphaswarm autopilot --config examples/autopilot_replay.toml", "alphaswarm dashboard --state runs/realtime", "alphaswarm halt --state runs/realtime --reason \"desk review\"\nalphaswarm resume --state runs/realtime"];
 $("#cmds").innerHTML = CM.map((c, i) => `<div><pre><code>${esc(c)}</code></pre><button type="button" data-i="${i}">Copy</button></div>`).join("");
 $("#cmds").addEventListener("click", async e => { const b = e.target.closest("button"); if (!b) return; try { await navigator.clipboard.writeText(CM[b.dataset.i]); b.textContent = "Copied"; } catch { b.textContent = "Select text"; } setTimeout(() => b.textContent = "Copy", 1400); });
 }

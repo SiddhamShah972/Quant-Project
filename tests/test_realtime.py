@@ -277,3 +277,32 @@ def test_paper_book_pays_borrow_on_its_shorts(tmp_path, market):
     for r in rows:  # dollar-neutral book: the short side is half the gross
         expect = r["turnover"] * cfg.backtest.cost_bps / 1e4 + r["exposure"] / 2 * rate
         assert abs(r["cost"] - expect) < 1e-9
+
+
+def test_directory_stream_quarantines_bad_files_and_reports_a_stale_feed(tmp_path, market):
+    """One corrupt file never blocks later bars or crashes the engine; a silent feed is reported."""
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    (inbox / "a_latest.csv").write_text("ticker,close\nAAA,1.0\n")  # no timestamp anywhere
+    (inbox / "b_garbage.csv").write_text("\x00\x01 not a csv")
+    (inbox / "c_noclose.csv").write_text("ticker,price,timestamp\nAAA,1.0,2020-01-01\n")
+    for t in (450, 451):
+        df = pd.DataFrame({"ticker": market.assets, "close": market.close[t]})
+        df["timestamp"] = str(market.dates[t])
+        df.to_csv(inbox / f"d_bar_{t}.csv", index=False)
+    seen = []
+    src = DirectoryStream(inbox, poll_seconds=0.01, idle_timeout=0.6, stale_after=0.2, settle_seconds=0.05,
+                          on_status=lambda kind, **kw: seen.append((kind, kw)))
+    got = list(src)
+    assert [str(ts)[:10] for ts, _ in got] == [str(market.dates[t]) for t in (450, 451)]
+    rejected = sorted(p.name for p in (inbox / "rejected").iterdir())
+    assert rejected == ["a_latest.csv", "b_garbage.csv", "c_noclose.csv"]
+    kinds = [k for k, _ in seen]
+    assert kinds.count("bar_rejected") == 3 and kinds[-1] == "feed_stale"
+
+    # the engine wires itself to the stream: feed problems become events (and alerts)
+    (inbox / "e_bad.csv").write_text("nope")
+    eng = RealtimeEngine(rt_cfg(tmp_path / "state"), history=market.slice(0, 450))
+    stream = DirectoryStream(inbox, poll_seconds=0.01, idle_timeout=0.5, settle_seconds=0.05)
+    eng.run(stream)
+    assert any(e["kind"] == "bar_rejected" and e["file"] == "e_bad.csv" for e in eng.state["events"])

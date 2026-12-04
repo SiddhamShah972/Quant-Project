@@ -828,6 +828,8 @@ class RealtimeEngine:
     def run(self, source: Iterable, max_bars: int | None = None, progress: Callable[[dict], None] | None = None,
             wait_for_research: bool = False) -> list[dict]:
         out = []
+        if getattr(source, "on_status", False) is None:  # feed problems (stale feed, rejected files) become events
+            source.on_status = self._event
         self._started = True
         self._event("engine_started", bars=self.state["bars"], portfolio_version=self.version())
         try:

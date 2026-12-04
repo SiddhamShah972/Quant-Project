@@ -12,17 +12,20 @@ high, low, close, volume (and any other fields). Sources:
 
 from __future__ import annotations
 
+import logging
 import queue
 import shutil
 import time
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 import numpy as np
 
 from .data.panel import MarketPanel
 
 __all__ = ["ReplayStream", "DirectoryStream", "QueueStream"]
+
+log = logging.getLogger("alphaswarm.streams")
 
 
 class ReplayStream:
@@ -48,42 +51,95 @@ class DirectoryStream:
     Columns: ``ticker`` plus fields (``close`` required); the timestamp comes from
     a ``timestamp``/``date`` column or, failing that, the file name stem. Processed
     files move to ``inbox/processed``. A file named ``STOP`` ends the stream.
+
+    A file that still cannot be read after ``settle_seconds`` (so it is not just
+    half-written) moves to ``inbox/rejected`` and the stream carries on: one bad
+    file never blocks the bars behind it or crashes the engine. If no bar arrives
+    for ``stale_after`` seconds the stream reports ``feed_stale`` (once), and
+    ``feed_resumed`` when bars come back. Reports go to ``on_status(kind, **info)``;
+    the real-time engine connects it to its event log and alerts.
     """
 
-    def __init__(self, inbox: str | Path, poll_seconds: float = 0.2, idle_timeout: float | None = None):
+    def __init__(self, inbox: str | Path, poll_seconds: float = 0.2, idle_timeout: float | None = None,
+                 stale_after: float | None = None, settle_seconds: float = 5.0,
+                 on_status: Callable[..., None] | None = None):
         self.inbox = Path(inbox)
         self.inbox.mkdir(parents=True, exist_ok=True)
         (self.inbox / "processed").mkdir(exist_ok=True)
         self.poll, self.idle_timeout = poll_seconds, idle_timeout
+        self.stale_after = stale_after if stale_after and stale_after > 0 else None
+        self.settle = settle_seconds
+        self.on_status = on_status
+        self._failing: dict[str, float] = {}
 
     def _files(self):
         return sorted(p for p in self.inbox.iterdir() if p.is_file() and p.suffix.lower() in (".csv", ".parquet"))
 
-    def __iter__(self):
+    def _status(self, kind: str, **info) -> None:
+        log.warning("%s %s", kind, info)
+        if self.on_status is not None:
+            try:
+                self.on_status(kind, **info)
+            except Exception:  # reporting must never stop the feed
+                log.exception("on_status callback failed for %s", kind)
+
+    def _read(self, f: Path):
         import pandas as pd
 
+        df = pd.read_parquet(f) if f.suffix.lower() == ".parquet" else pd.read_csv(f)
+        df.columns = [str(c).strip().lower() for c in df.columns]
+        missing = [c for c in ("ticker", "close") if c not in df.columns]
+        if missing:
+            raise ValueError(f"missing column(s) {missing}")
+        if df.empty:
+            raise ValueError("no rows")
+        ts_col = next((c for c in ("timestamp", "datetime", "date") if c in df.columns), None)
+        ts = pd.to_datetime(df[ts_col].iloc[0]) if ts_col else pd.to_datetime(f.stem.replace("_", " "))
+        if pd.isna(ts):
+            raise ValueError("no timestamp")
+        return np.datetime64(ts.to_datetime64()), df
+
+    def _reject(self, f: Path, why: str) -> None:
+        dest = self.inbox / "rejected"
+        dest.mkdir(exist_ok=True)
+        shutil.move(str(f), dest / f.name)
+        self._status("bar_rejected", file=f.name, error=why[:300])
+
+    def __iter__(self):
         idle_since = time.monotonic()
+        stale = False
         while True:
             if (self.inbox / "STOP").exists():
                 return
             files = self._files()
             if not files:
-                if self.idle_timeout is not None and time.monotonic() - idle_since > self.idle_timeout:
+                now = time.monotonic()
+                if self.idle_timeout is not None and now - idle_since > self.idle_timeout:
                     return
+                if self.stale_after and not stale and now - idle_since > self.stale_after:
+                    stale = True
+                    self._status("feed_stale", seconds=round(now - idle_since, 1))
                 time.sleep(self.poll)
                 continue
             for f in files:
                 try:
-                    df = pd.read_parquet(f) if f.suffix.lower() == ".parquet" else pd.read_csv(f)
-                except Exception:  # partially written file: try again next poll
-                    time.sleep(self.poll)
+                    ts, df = self._read(f)
+                except Exception as exc:
+                    first = self._failing.setdefault(f.name, time.monotonic())
+                    if time.monotonic() - first >= self.settle:  # not a half-written file: quarantine it
+                        self._failing.pop(f.name, None)
+                        self._reject(f, f"{type(exc).__name__}: {exc}")
+                        continue
+                    time.sleep(self.poll)  # maybe still being written: try again next poll
                     break
-                df.columns = [str(c).strip().lower() for c in df.columns]
-                ts_col = next((c for c in ("timestamp", "datetime", "date") if c in df.columns), None)
-                ts = pd.to_datetime(df[ts_col].iloc[0]) if ts_col else pd.to_datetime(f.stem.replace("_", " "))
+                self._failing.pop(f.name, None)
                 shutil.move(str(f), self.inbox / "processed" / f.name)
-                idle_since = time.monotonic()
-                yield np.datetime64(ts.to_datetime64()), df
+                now = time.monotonic()
+                if stale:
+                    self._status("feed_resumed", seconds=round(now - idle_since, 1))
+                    stale = False
+                idle_since = now
+                yield ts, df
 
 
 class QueueStream:

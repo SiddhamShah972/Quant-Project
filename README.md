@@ -74,6 +74,7 @@ background process:             research swarm on a snapshot -> challenger -> ch
 * **No cold first bar.** A newly installed portfolio is scored once in a dry run, so the first live bar after a start or a hot-swap is as fast as the rest.
 * **Research never blocks trading.** It runs in a separate process that reads the knowledge base and returns what it found; the trading process merges it and stays the only writer. A research crash is logged and the next bar trades as usual. The live path is pinned to one core so research cannot slow it down.
 * **Bar sources:** `ReplayStream` (history at any pace), `DirectoryStream` (an inbox folder; one file per bar from a vendor job or a broker websocket bridge), `QueueStream` (push bars from Python). Minute bars work too: set `backtest.bars_per_year = 98280`.
+* **A bad feed cannot stall the book silently.** An inbox file that is still unreadable after a few seconds, so not just half-written (no timestamp, no `close` column, garbage), is moved to `inbox/rejected/` with an alert, and the bars behind it trade as usual. If no bar arrives for `realtime.stale_after_seconds`, the engine raises `feed_stale`, then `feed_resumed` when bars return.
 * **Outputs:** `outbox/latest_targets.csv` and `latest_orders.json` on every rebalance, a forward-only `track_record.csv`, and `realtime_report.md` with latency percentiles.
 
 ## Risk, costs and capacity
@@ -189,7 +190,7 @@ All agents communicate only through publish/subscribe message buses. Every messa
 | Champion/challenger deployment; pruning; go flat when nothing valid remains | Deploying a worse model, trading dead factors |
 | Statistical retirement (z-tests vs. expectation) with hysteresis (entry bar ≫ exit bar) | Churning good factors on noise, or keeping broken ones |
 | Point-in-time universe, execution delay, transaction costs on every unit traded | Untradable paper alpha |
-| Incomplete-bar guard, stale-data guard, research failures isolated (trading continues), agent failures isolated by the bus | One bad input or bug halting the system |
+| Incomplete-bar guard, stale-data guard, unreadable bar files quarantined, silent-feed watchdog, research failures isolated (trading continues), agent failures isolated by the bus | One bad input or bug halting the system, or a dead feed going unnoticed |
 | Exclusive lock per state directory; atomic state writes; resume from the last completed cycle | Two processes trading one book, corrupted state, lost work |
 | Kill switch (`alphaswarm halt`) and hard pre-trade limits on every order batch; the paper book records what was sent | A runaway model, fat-finger orders, trading more than the market can absorb |
 | A book that goes flat (kill switch, or every factor retired) always sends closing orders to the outbox | The OMS holding positions the system believes are closed |
@@ -202,7 +203,7 @@ All agents communicate only through publish/subscribe message buses. Every messa
 
 ```bash
 pip install -e ".[dev]"          # numpy, pandas, numba; extras: [fast] [llm] [yahoo] [parquet]
-pytest                           # 132 tests
+pytest                           # 133 tests
 alphaswarm bench                 # measure this machine: CPU backends, GPU if present, live latency
 alphaswarm dashboard --state runs/realtime   # live browser dashboard at http://127.0.0.1:8765
 alphaswarm halt --state runs/realtime        # kill switch (see Pre-trade controls); alphaswarm resume to undo
@@ -345,6 +346,7 @@ Its proposals pass through exactly the same evaluation and critic gates as every
 | `autopilot.max_drawdown / derisk_scale / capital` | 10% / 0.5 / 1 M | Risk control and order sizing |
 | `realtime.async_research / research_every_bars / monitor_every_bars` | on / 20 / 5 | Real-time engine cadence |
 | `realtime.rebalance_threshold / live_threads / max_history_bars` | 0 / 1 / 0 | Trade filter, cores for the live path, memory cap |
+| `realtime.stale_after_seconds` | 0 (off) | Alert when the inbox gets no bar for this long (e.g. 120 for minute bars) |
 | `compute.cpu / gpu / gpu_dtype` | auto / auto / float32 | Compiled kernels when installed; GPU only if calibration passes |
 | `backtest.bars_per_year` | 252 | Annualisation (98,280 for 1-minute bars) |
 | `backtest.aum / impact_coef` | 0 / 0.1 | Capital for market-impact costs in backtests (0 = fixed costs only); square-root impact coefficient |

@@ -314,7 +314,8 @@ def cmd_realtime(args) -> int:
     else:
         if not rt.inbox:
             raise ValueError("live mode needs --inbox DIR (or realtime.inbox): one CSV/Parquet file per bar")
-        history, source = panel, DirectoryStream(rt.inbox, poll_seconds=rt.poll_seconds)
+        history, source = panel, DirectoryStream(rt.inbox, poll_seconds=rt.poll_seconds,
+                                                 stale_after=rt.stale_after_seconds)
         mode = f"watching {rt.inbox}"
     engine = RealtimeEngine(cfg, history=history)
     print(f"real-time engine | {panel.N} assets | {mode} | state {cfg.state_dir}", flush=True)

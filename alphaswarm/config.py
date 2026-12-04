@@ -113,7 +113,8 @@ class AlertsConfig:
     webhook_url_env: str = "ALPHASWARM_WEBHOOK_URL"  # environment variable holding the webhook URL
     events: tuple = ("kill_switch", "kill_switch_released", "halted", "promoted", "pruned", "retired", "derisk",
                      "rerisk", "research_failed", "execution_error", "agent_error", "engine_error",
-                     "engine_started", "engine_stopped", "limits_binding")
+                     "engine_started", "engine_stopped", "limits_binding", "feed_stale", "feed_resumed",
+                     "bar_rejected", "incomplete_bar")
     min_interval_seconds: float = 300.0  # per event kind: at most one alert in this many seconds
     timeout_seconds: float = 5.0
     retries: int = 2
@@ -176,6 +177,7 @@ class RealtimeConfig:
     replay_speed: float = 0.0  # replay mode: bars per second (0 = as fast as possible)
     inbox: str = ""  # directory watched for new bar files (live mode)
     poll_seconds: float = 0.2
+    stale_after_seconds: float = 0.0  # inbox mode: alert if no bar arrives for this long (0 = off)
     checkpoint_every_bars: int = 1
     live_threads: int = 1  # compute threads for the live decision path (research gets the remaining cores)
 
