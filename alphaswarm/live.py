@@ -16,7 +16,7 @@ import math
 import numpy as np
 
 from .analytics.backtest import BacktestConfig, Backtester, smooth_weights
-from .analytics.metrics import finite, periods_per_year, sharpe
+from .analytics.metrics import finite, periods_per_year, set_periods_per_year, sharpe
 from .analytics.portfolio import PortfolioSpec, book_weights, combine, factor_signal
 from .data.panel import MarketPanel, UniverseConfig, build_universe
 from .expr.evaluator import Evaluator
@@ -35,6 +35,7 @@ def build_stack(spec_d: dict, panel: MarketPanel):
     spec = PortfolioSpec.from_dict(spec_d)
     ucfg = UniverseConfig(**spec_d.get("universe", {}))
     bcfg = BacktestConfig(**spec_d.get("backtest", {}))
+    set_periods_per_year(bcfg.bars_per_year)  # annualise as the portfolio was designed (daily vs intraday)
     missing = {f for e in spec.factors for f in _fields(e)} - set(panel.fields)
     if missing:
         raise LiveError(f"data is missing field(s) required by the library: {sorted(missing)}")
