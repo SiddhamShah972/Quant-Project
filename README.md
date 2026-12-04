@@ -93,6 +93,26 @@ Set any of `risk.target_vol`, `risk.beta_neutral` or `risk.max_weight` and the p
 
 All of it appears in the research report under *Capacity*, *Style exposure and residual alpha* and *Alpha decay*.
 
+## Pre-trade controls
+
+The model proposes target weights; the pre-trade controls decide what is sent. They run on the orders themselves, after the risk overlay, in both the real-time engine and the autopilot.
+
+```bash
+alphaswarm halt   --state runs/realtime --reason "desk review"   # next bar: send orders that close every position
+alphaswarm halt   --state runs/realtime --freeze                   # next bar: send nothing, keep what is held
+alphaswarm resume --state runs/realtime
+```
+
+* **Kill switch.** `halt` writes a `KILL` file into the state directory, which any operator, script or monitoring system can create. The engine checks for it on every bar. Research and monitoring carry on, so the book can restart straight away. An unreadable `KILL` file still halts. The switch shows in `alphaswarm status`, on the dashboard, in the report and in the event log.
+* **Hard limits** (`[limits]`, all off by default):
+  * `max_weight`: per-name position cap;
+  * `max_gross`: gross exposure cap;
+  * `max_participation`: largest trade as a fraction of the name's 20-bar average traded value. A name with unknown liquidity is not traded;
+  * `max_turnover`: cap on the trades in one rebalance.
+
+  A binding limit moves the book part of the way to the target, never past it, and the book gets there over the next rebalances. Each order manifest records which limits bound.
+* **The paper book holds what was sent.** The track record therefore includes the cost of the limits, and of trades skipped by `realtime.rebalance_threshold`.
+
 ## Speed and compute
 
 | Universe | NumPy | Compiled kernels (numba, 4 cores) | Speed-up |
@@ -159,6 +179,8 @@ All agents communicate only through publish/subscribe message buses. Every messa
 | Point-in-time universe, execution delay, transaction costs on every unit traded | Untradable paper alpha |
 | Incomplete-bar guard, stale-data guard, research failures isolated (trading continues), agent failures isolated by the bus | One bad input or bug halting the system |
 | Exclusive lock per state directory; atomic state writes; resume from the last completed cycle | Two processes trading one book, corrupted state, lost work |
+| Kill switch (`alphaswarm halt`) and hard pre-trade limits on every order batch; the paper book records what was sent | A runaway model, fat-finger orders, trading more than the market can absorb |
+| A book that goes flat (kill switch, or every factor retired) always sends closing orders to the outbox | The OMS holding positions the system believes are closed |
 | Strict config validation, deterministic runs per seed, holdout-view counter | Silent misconfiguration, irreproducibility, quiet peeking |
 
 ---
@@ -167,9 +189,10 @@ All agents communicate only through publish/subscribe message buses. Every messa
 
 ```bash
 pip install -e ".[dev]"          # numpy, pandas, numba; extras: [fast] [llm] [yahoo] [parquet]
-pytest                           # 118 tests
+pytest                           # 124 tests
 alphaswarm bench                 # measure this machine: CPU backends, GPU if present, live latency
 alphaswarm dashboard --state runs/realtime   # live browser dashboard at http://127.0.0.1:8765
+alphaswarm halt --state runs/realtime        # kill switch (see Pre-trade controls); alphaswarm resume to undo
 
 # Real time: trade every bar, research in the background (replayed market, 20 bars/s)
 alphaswarm realtime --replay --replay-start 1500 --speed 20
@@ -209,6 +232,7 @@ alphaswarm init-config > my_config.toml
 | `research/cycle_*/report.md` | Full report of each research run |
 | `library.json`, `ledger.jsonl`, `agent_state.json`, `autopilot_state.json` | Knowledge base and loop state (resumable) |
 | `pipeline.jsonl`, `messages.jsonl` | Audit trails of every agent message |
+| `KILL` | Present only while the kill switch is on (`alphaswarm halt` / `resume`) |
 
 `alphaswarm dashboard --state DIR` reads these files and shows them in a browser, refreshing every 2 seconds. It is read-only and serves only its own page and a JSON endpoint; it binds to localhost by default, because it has no authentication. `--snapshot out.html` writes a self-contained copy to share instead.
 
@@ -314,6 +338,7 @@ Its proposals pass through exactly the same evaluation and critic gates as every
 | `risk.beta_neutral / max_weight` | off / 0 (off) | Market-beta neutrality; per-name cap as a share of gross |
 | `risk.model_window / model_factors / model_refresh` | 252 / 5 / 21 | Statistical risk model |
 | `critic.max_style_r2` | 1.0 (off) | Reject factors whose returns known styles explain this well |
+| `limits.max_weight / max_gross / max_participation / max_turnover` | all 0 (off) | Hard pre-trade limits on every order batch |
 
 ---
 
@@ -336,6 +361,7 @@ alphaswarm/
                        overlay), attribution.py (market impact, capacity, styles, alpha decay)
   data/                panel, cleaning, point-in-time universe, loaders, synthetic market
   dashboard.py         live browser dashboard for a state directory
+  pretrade.py          kill switch and hard pre-trade limits
   live.py, report.py, cli.py
 docs/how_it_works.html animated visual explainer (open in a browser)
 deploy/gcp/            Cloud Build config, VM start-up script, deploy and GPU-benchmark scripts

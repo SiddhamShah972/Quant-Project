@@ -41,6 +41,7 @@ from ..expr.ops import EvalContext
 from ..feeds import Feed, FeedExhausted
 from ..live import build_stack, health_table, spec_weights
 from ..memory import KnowledgeBase, atomic_write_json
+from ..pretrade import apply_limits, kill_status, trailing_adv
 
 __all__ = [
     "PTopics",
@@ -527,7 +528,8 @@ class ExecutionAgent(PipelineAgent):
             ch = p.champion_at(dates[i])
             if ch is not None:
                 by_version.setdefault(ch["version"], []).append(i)
-        latest = None
+        targets: dict[int, tuple] = {}  # date index -> (version, target row, signal, universe, scale)
+        failed: set[int] = set()
         for version, idxs in by_version.items():
             ch = next(c for c in p.state["champions"] if c["version"] == version)
             try:
@@ -536,19 +538,45 @@ class ExecutionAgent(PipelineAgent):
             except Exception as exc:
                 log.error("cannot compute targets for version %s: %s", version, exc)
                 p.event("execution_error", version=version, error=str(exc))
+                failed.update(idxs)
                 continue
             for i in idxs:
                 scale = p.scale_at(dates[i])
-                row = w[i] * scale
-                paper["pending"][dates[i]] = {a: float(x) for a, x in zip(panel.assets, row) if x != 0}
-                if i == panel.T - 1:
-                    latest = (version, row, sig[i], uni[i], scale)
+                targets[i] = (version, w[i] * scale, sig[i], uni[i], scale)
+        # pre-trade controls, date by date: each day's trades start from the previous day's sent book
+        kill = kill_status(p.state_dir)
+        lim = p.cfg.limits
+        vol = panel.fields.get("volume")
+        held = self._last_sent(panel)
+        latest = None
         for i in new_idx:
-            paper["pending"].setdefault(dates[i], {})  # flat if no champion was in force
+            if i in failed:  # targets unknown: hold the book rather than guess
+                version, row, sig_i, uni_i, scale = p.version(), held.copy(), None, None, p.scale_at(dates[i])
+            else:  # flat if no champion was in force
+                version, row, sig_i, uni_i, scale = targets.get(i, (p.version(), np.zeros(panel.N), None, None,
+                                                                   p.scale_at(dates[i])))
+            adv = None
+            if kill is None and lim.max_participation > 0 and vol is not None:
+                adv = trailing_adv(panel.close[: i + 1], vol[: i + 1], lim.adv_window)
+            sent, pre = apply_limits(row, held, lim, p.cfg.autopilot.capital, adv, kill)
+            paper["pending"][dates[i]] = {a: float(x) for a, x in zip(panel.assets, sent) if x != 0}
+            if i == panel.T - 1:
+                latest = (version, sent, sig_i, uni_i, scale, held.copy(), pre)
+            held = sent
         if new_idx:
             paper["last_signal_date"] = dates[new_idx[-1]]
+            paper["last_sent"] = {a: float(x) for a, x in zip(panel.assets, held) if x != 0}
+        if kill and not p.state.get("kill"):
+            p.event("kill_switch", action=kill["action"], reason=kill["reason"])
+        elif not kill and p.state.get("kill"):
+            p.event("kill_switch_released")
+        p.state["kill"] = kill
         realized = self._realize(panel, dates)
-        orders = self._write_orders(panel, latest) if latest else None
+        orders = None
+        # write orders whenever there is something to hold, or the OMS still holds the last orders
+        # (catching up several days, the paper book can be flat already while the OMS is not)
+        if latest is not None and (latest[1].any() or latest[5].any() or self._oms_gross() > 0):
+            orders = self._write_orders(panel, latest)
         rows = read_track_record(p.state_dir)
         stats = live_stats(rows)
         p.info.update({"orders": orders, "realized_days": len(realized), "live_sharpe": stats.get("sharpe"),
@@ -604,14 +632,35 @@ class ExecutionAgent(PipelineAgent):
                     wr.writerow({k: (f"{v:.10f}" if isinstance(v, float) else v) for k, v in row.items()})
         return out
 
+    def _oms_gross(self) -> float:
+        """Gross of the last orders written to the outbox (what the OMS was last told to hold)."""
+        g = self.p.state["paper"].get("orders_gross")
+        if g is None:  # older state: read the manifest
+            try:
+                g = json.loads((self.p.state_dir / "outbox" / "latest_orders.json").read_text()).get("gross", 0.0)
+            except (OSError, ValueError):
+                g = 0.0
+        return float(g or 0.0)
+
+    def _last_sent(self, panel: MarketPanel) -> np.ndarray:
+        """Weights last sent to the OMS (older state: the latest pending or realised book)."""
+        paper = self.p.state["paper"]
+        last = paper.get("last_sent")
+        if last is None:
+            pend = paper["pending"]
+            last = pend[max(pend)] if pend else (paper["last_weights"] or {})
+        return np.array([float(last.get(a, 0.0)) for a in panel.assets])
+
     def _write_orders(self, panel: MarketPanel, latest) -> dict:
         import pandas as pd
 
         p = self.p
-        version, row, sig, uni, scale = latest
+        version, row, sig, uni, scale, prev_row, pre = latest
         cap = p.cfg.autopilot.capital
-        prev = p.state["paper"]["last_weights"]
-        prev_row = np.array([prev.get(a, 0.0) for a in panel.assets])
+        if sig is None:
+            sig = np.full(panel.N, np.nan)
+        if uni is None:
+            uni = np.zeros(panel.N, dtype=bool)
         close = panel.close[-1]
         with np.errstate(invalid="ignore", divide="ignore"):
             shares = np.where(np.isfinite(close) & (close > 0), np.round(cap * row / close), 0.0)
@@ -635,8 +684,10 @@ class ExecutionAgent(PipelineAgent):
             "n_short": int((row < 0).sum()),
             "turnover_vs_held": float(np.abs(row - prev_row).sum()),
             "file": f"targets_{date}.csv",
+            "pretrade": {"status": pre["status"], "binding": pre["binding"]},
         }
         atomic_write_json(out / "latest_orders.json", manifest)
+        p.state["paper"]["orders_gross"] = manifest["gross"]
         return manifest
 
 

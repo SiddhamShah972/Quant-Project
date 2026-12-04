@@ -196,15 +196,27 @@ def cmd_autopilot(args) -> int:
 def cmd_status(args) -> int:
     from .agents.operations import live_stats, read_track_record
 
+    from .pretrade import kill_status
+
     sd = Path(args.state)
-    path = sd / "autopilot_state.json"
-    if not path.exists():
-        print(f"no autopilot state in {sd}")
+    rt_path, ap_path = sd / "realtime_state.json", sd / "autopilot_state.json"
+    if not rt_path.exists() and not ap_path.exists():
+        print(f"no autopilot or real-time state in {sd}")
         return 1
-    st = json.loads(path.read_text())
+    realtime = rt_path.exists()
+    st = json.loads((rt_path if realtime else ap_path).read_text())
     champ = st["champions"][-1] if st["champions"] else None
     live = live_stats(read_track_record(sd))
-    print(f"cycles completed : {st['cycle']}   data through: {st.get('last_data_date')}")
+    kill = kill_status(sd)
+    if kill:
+        print(f"KILL SWITCH ON   : {kill['action']} since {kill['at']} - {kill['reason'] or 'no reason given'}"
+              f"  (alphaswarm resume --state {sd})")
+    if realtime:
+        lat = st.get("latency_ms") or {}
+        print(f"bars processed   : {st['bars']}   last bar: {st.get('last_ts')}   "
+              f"decision p50 {lat.get('p50', float('nan')):.1f} ms, p99 {lat.get('p99', float('nan')):.1f} ms")
+    else:
+        print(f"cycles completed : {st['cycle']}   data through: {st.get('last_data_date')}")
     if champ and champ.get("spec"):
         print(f"portfolio        : v{champ['version']} deployed {champ['deployed_at']} - {champ['reason']}")
         for f, w in zip(champ["spec"]["factors"], champ["spec"]["weights"]):
@@ -212,8 +224,14 @@ def cmd_status(args) -> int:
     else:
         print("portfolio        : flat (none deployed)")
     print(f"risk scale       : {st['risk']['scale']}")
+    binding = (st.get("pretrade") or {}).get("binding")
+    if binding:
+        print(f"limits binding   : {', '.join(binding)}")
     r = st["research"]
-    print(f"research         : {r['runs']} runs, every {r['every']} cycles, last at cycle {r['last_cycle']}")
+    if realtime:
+        print(f"research         : {r['runs']} runs, every {r['every']} bars, last at bar {r.get('last_bar')}")
+    else:
+        print(f"research         : {r['runs']} runs, every {r['every']} cycles, last at cycle {r['last_cycle']}")
     if live.get("days"):
         print(f"live paper record: {live['days']} days | Sharpe {live['sharpe']:.2f} | total {live['total_return']:.2%} "
               f"| max DD {live['max_drawdown']:.2%} | current DD {live['current_drawdown']:.2%}")
@@ -221,7 +239,31 @@ def cmd_status(args) -> int:
     if orders.exists():
         o = json.loads(orders.read_text())
         print(f"latest orders    : {o['as_of']} (execute {o['execute']}) {o['n_long']} long / {o['n_short']} short, "
-              f"gross {o['gross']:.2f}, file outbox/{o['file']}")
+              f"gross {o['gross']:.2f}, file outbox/{o.get('file', 'latest_targets.csv')}")
+    return 0
+
+
+def cmd_halt(args) -> int:
+    from .pretrade import halt
+
+    if not Path(args.state).is_dir():
+        print(f"no state directory {args.state}")
+        return 1
+    action = "freeze" if args.freeze else "flatten"
+    path = halt(args.state, args.reason or "", action)
+    what = "send no new orders and keep current positions" if args.freeze else "send orders to close every position"
+    print(f"kill switch set ({path}): on its next bar or cycle the engine will {what}. "
+          f"Research continues. Undo with: alphaswarm resume --state {args.state}")
+    return 0
+
+
+def cmd_resume(args) -> int:
+    from .pretrade import resume
+
+    if resume(args.state):
+        print("kill switch removed: trading resumes on the next bar or cycle")
+    else:
+        print("no kill switch was set")
     return 0
 
 
@@ -409,6 +451,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--llm", action="store_true")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(fn=cmd_realtime)
+
+    p = sub.add_parser("halt", help="kill switch: stop trading a book on its next bar or cycle")
+    p.add_argument("--state", required=True)
+    p.add_argument("--reason", help="recorded in the events and shown on the dashboard")
+    p.add_argument("--freeze", action="store_true", help="keep current positions instead of flattening them")
+    p.set_defaults(fn=cmd_halt)
+
+    p = sub.add_parser("resume", help="remove the kill switch")
+    p.add_argument("--state", required=True)
+    p.set_defaults(fn=cmd_resume)
 
     p = sub.add_parser("dashboard", help="live browser dashboard for a state directory")
     p.add_argument("--state", required=True)

@@ -15,6 +15,8 @@ import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from .pretrade import kill_status
+
 __all__ = ["collect", "serve", "snapshot", "make_server"]
 
 
@@ -107,6 +109,8 @@ def collect(state_dir) -> dict:
         "track": _track(sd),
         "positions": _positions(sd),
         "events": list(reversed((st.get("events") or [])[-25:])),
+        "kill": kill_status(sd),
+        "limits_binding": (st.get("pretrade") or {}).get("binding") or [],
     }
 
 
@@ -150,9 +154,12 @@ ul{list-style:none;margin:0;padding:0;font-size:13px}
 li{padding:5px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 code{font-size:12.5px;overflow-wrap:anywhere}
 .muted{color:var(--muted);font-size:13px}
+.halt{background:var(--neg);color:#fff;padding:10px max(4vw,16px);font-weight:600}
+.halt code{color:#fff}
 @media(max-width:900px){.grid,.three{grid-template-columns:minmax(0,1fr)}}
 </style></head><body>
 <header class="strip"><h1>AlphaSwarm live</h1><span id="hdr"><i class="live off"></i>connecting</span></header>
+<div class="halt" id="halt" role="alert" hidden></div>
 <main>
  <section class="kpis" id="kpis" aria-label="Key figures"></section>
  <div class="grid">
@@ -203,6 +210,7 @@ function positions(d) {
  const row = (r, cls) => `<div class="pos"><span>${esc(r.ticker)}</span><i class="${cls}" style="width:${(Math.abs(r.weight) / mx * 100).toFixed(1)}%"></i><em>${(r.weight * 100).toFixed(2)}%</em></div>`;
  $("#pos").innerHTML = all.length ? p.longs.map(r => row(r, "")).join("") + p.shorts.map(r => row(r, "s")).join("") : `<p class="muted">No orders yet.</p>`;
  const mf = p.manifest; $("#orders").textContent = mf ? `Orders as of ${mf.as_of}: ${mf.n_long} long / ${mf.n_short} short, gross ${num(mf.gross)}, execute ${mf.execute}.` : "";
+ if (d.limits_binding && d.limits_binding.length) $("#orders").textContent += ` Limits binding: ${d.limits_binding.join(", ")}.`;
 }
 function portfolio(d) {
  const pf = d.portfolio;
@@ -215,6 +223,8 @@ function render() {
  if (!data) return;
  const d = data, live = !window.__DATA__;
  $("#hdr").innerHTML = `<i class="live${ok ? "" : " off"}"></i>${esc(d.mode)} · last bar ${esc(d.last_bar ?? "–")} · ${esc(d.bars ?? 0)} ${d.mode === "realtime" ? "bars" : "cycles"} · research ${d.research.running ? "running" : "idle"} (${esc(d.research.runs ?? 0)} runs)${live ? "" : " · snapshot"}`;
+ const h = $("#halt"); h.hidden = !d.kill;
+ if (d.kill) h.innerHTML = `Kill switch on (${esc(d.kill.action)}) since ${esc(d.kill.at ?? "–")}${d.kill.reason ? ": " + esc(d.kill.reason) : ""}. Trading is stopped; research continues. Resume with <code>alphaswarm resume --state ${esc(d.state_dir)}</code>.`;
  kpis(d); chart(d); positions(d); portfolio(d);
  $("#ev").innerHTML = d.events.length ? d.events.map(e => `<li><b>${esc(e.kind)}</b> ${esc(e.ts || e.date || "")} ${esc(e.reason || e.expr || (e.triggers || []).join(", ") || "")}</li>`).join("") : `<li class="muted">No events yet.</li>`;
  $("#lib").innerHTML = d.library.active.map(e => `<li><code>${esc(e)}</code></li>`).join("") + `<li class="muted">${d.library.active.length} active, ${d.library.retired} retired</li>`;

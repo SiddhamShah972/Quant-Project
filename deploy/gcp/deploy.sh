@@ -97,5 +97,7 @@ cat <<MSG
 ==> done. Useful commands:
   logs:    gcloud logging read 'resource.type="gce_instance" AND jsonPayload.container.name:"alphaswarm"' --limit 50 --project $PROJECT
   status:  gcloud compute ssh $NAME --zone $ZONE --command 'sudo docker run --rm -v /mnt/disks/alphaswarm:/data $IMAGE status --state /data/state'
+  halt:    gcloud compute ssh $NAME --zone $ZONE --command 'sudo docker run --rm -v /mnt/disks/alphaswarm:/data $IMAGE halt --state /data/state'
+  resume:  gcloud compute ssh $NAME --zone $ZONE --command 'sudo docker run --rm -v /mnt/disks/alphaswarm:/data $IMAGE resume --state /data/state'
   stop:    gcloud compute instances stop $NAME --zone $ZONE     (graceful; state is kept on $NAME-data)
 MSG

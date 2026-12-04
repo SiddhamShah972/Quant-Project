@@ -95,6 +95,17 @@ class RiskConfig:
 
 
 @dataclass
+class LimitsConfig:
+    """Hard pre-trade limits on every order batch (see alphaswarm/pretrade.py). All off by default."""
+
+    max_weight: float = 0.0  # per-name |weight| cap, fraction of capital (0 = off)
+    max_gross: float = 0.0  # gross exposure cap (0 = off)
+    max_participation: float = 0.0  # max trade per name as a fraction of its average traded value (0 = off)
+    max_turnover: float = 0.0  # max sum of |trades| per rebalance (0 = off)
+    adv_window: int = 20  # bars in the traded-value average used by max_participation
+
+
+@dataclass
 class LLMConfig:
     enabled: bool = False
     model: str = "claude-opus-5-5"
@@ -177,6 +188,7 @@ class RunConfig:
     critic: CriticConfig = field(default_factory=CriticConfig)
     portfolio: PortfolioConfig = field(default_factory=PortfolioConfig)
     risk: RiskConfig = field(default_factory=RiskConfig)
+    limits: LimitsConfig = field(default_factory=LimitsConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
     realtime: RealtimeConfig = field(default_factory=RealtimeConfig)

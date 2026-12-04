@@ -52,9 +52,15 @@ Options: `REGION`, `ZONE`, `MACHINE` (default `e2-standard-4`, enough for about 
 ```bash
 gcloud logging read 'resource.type="gce_instance" AND jsonPayload.container.name:"alphaswarm"' --limit 50
 gcloud compute ssh alphaswarm-realtime --command 'sudo cat /mnt/disks/alphaswarm/state/realtime_report.md'
+# kill switch: the engine stops trading on its next bar (flatten; add --freeze to keep positions)
+gcloud compute ssh alphaswarm-realtime --command 'sudo docker run --rm -v /mnt/disks/alphaswarm:/data IMAGE halt --state /data/state --reason "desk review"'
+gcloud compute ssh alphaswarm-realtime --command 'sudo docker run --rm -v /mnt/disks/alphaswarm:/data IMAGE resume --state /data/state'
 gcloud compute instances stop alphaswarm-realtime      # graceful; you keep paying only for the disk
 gcloud compute instances delete alphaswarm-realtime    # the data disk survives (auto-delete=no)
 ```
+
+`IMAGE` is the image the deploy script printed (it also prints these commands with the image filled
+in). The kill switch is a file, so it survives restarts until you resume.
 
 Costs: you pay for the VM while it runs, for the disk always and for builds and storage as
 used. Check the Google Cloud pricing calculator for your region and machine type.

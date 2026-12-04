@@ -46,6 +46,7 @@ from .expr.nodes import canonical, lookback, parse, rows_needed, strip_neg
 from .expr.ops import OPS, EvalContext, cs_rank, cs_zscore, grp_demean
 from .live import build_stack, health_table, spec_weights
 from .memory import FactorRecord, KnowledgeBase, atomic_write_json
+from .pretrade import apply_limits, kill_status, limits_enabled, trailing_adv
 
 log = logging.getLogger("alphaswarm.realtime")
 
@@ -421,6 +422,7 @@ def _default_state(cfg: RunConfig) -> dict:
         "research": {"runs": 0, "last_bar": None, "every": cfg.realtime.research_every_bars, "submitted": None},
         "paper": {"pending": {}, "last_weights": None, "last_orders": None},
         "equity": {"value": 1.0, "peak": 1.0},
+        "pretrade": {"kill": None, "binding": [], "binding_bars": 0, "halted_bars": 0},
         "decay_streak": {},
         "events": [],
         "latency_ms": {},
@@ -541,8 +543,10 @@ class RealtimeEngine:
         self.state["last_ts"] = str(ts)
 
         realized = self._realize()
-        w = self._decide()
-        orders = self._orders(w)
+        target = self._decide()
+        w, pre = self._pretrade(target)
+        orders = self._orders(w, pre)
+        self._book_sent()
         decision_ms = 1000 * (time.perf_counter() - t0)
         self.latency.append(decision_ms)
 
@@ -558,20 +562,54 @@ class RealtimeEngine:
         self.housekeeping.append(1000 * (time.perf_counter() - t1))
         info.update({"decision_ms": round(decision_ms, 2), "orders": orders, "realized": realized,
                      "version": self.version(), "research_running": self._future is not None})
+        if pre["status"] != "ok" or pre["binding"]:
+            info["pretrade"] = {"status": pre["status"], "binding": pre["binding"]}
         self.bar_log.append(info)
         return info
 
     # ---- decision path ------------------------------------------------------
     def _decide(self) -> np.ndarray:
-        n = len(self.hist.assets)
+        """The model's target weights for this bar (after the risk overlay and drawdown de-risking)."""
         if self.scorer is None:
-            w = np.zeros(n)
-        else:
-            w, _ = self.scorer.score(self.hist)
-            w = w * float(self.state["risk"]["scale"])
+            return np.zeros(len(self.hist.assets))
+        w, _ = self.scorer.score(self.hist)
+        return w * float(self.state["risk"]["scale"])
+
+    def _held(self) -> np.ndarray:
+        """Weights last sent to the OMS: what the book holds once they are executed."""
+        lo = self.state["paper"]["last_orders"]
+        return np.asarray(lo, dtype=np.float64) if lo is not None else np.zeros(len(self.hist.assets))
+
+    def _pretrade(self, target: np.ndarray) -> tuple[np.ndarray, dict]:
+        """Kill switch and hard limits: turn the model's target into the weights actually sent."""
+        kill = kill_status(self.state_dir)
+        pt = self.state.setdefault("pretrade", {"kill": None, "binding": [], "binding_bars": 0, "halted_bars": 0})
+        if bool(kill) != bool(pt.get("kill")):
+            if kill:
+                self._event("kill_switch", action=kill["action"], reason=kill["reason"])
+                log.warning("kill switch: %s (%s)", kill["action"], kill["reason"] or "no reason given")
+            else:
+                self._event("kill_switch_released")
+                log.warning("kill switch released: trading resumes")
+            pt["kill"] = kill
+        lim = self.cfg.limits
+        adv = None
+        if kill is None and lim.max_participation > 0:
+            win = self.hist.window(lim.adv_window)
+            adv = trailing_adv(win["close"], win.get("volume"), lim.adv_window)
+        w, rep = apply_limits(target, self._held(), lim, self.cfg.autopilot.capital, adv, kill)
+        names = sorted({b.split(":")[0] for b in rep["binding"]})
+        if names != pt.get("binding", []):
+            self._event("limits_binding" if names else "limits_clear", limits=rep["binding"])
+            pt["binding"] = names
+        pt["binding_bars"] = pt.get("binding_bars", 0) + bool(names)
+        pt["halted_bars"] = pt.get("halted_bars", 0) + bool(kill)
+        return w, rep
+
+    def _book_sent(self) -> None:
+        """The paper book holds what was sent (orders skipped by the trade filter leave it unchanged)."""
         self.state["paper"]["pending"][str(self.hist.last_ts)] = {
-            "w": w.tolist(), "version": self.version(), "scale": float(self.state["risk"]["scale"])}
-        return w
+            "w": self._held().tolist(), "version": self.version(), "scale": float(self.state["risk"]["scale"])}
 
     def _realize(self) -> int:
         """Book this bar's return for the position decided ``1 + delay`` bars earlier."""
@@ -616,7 +654,7 @@ class RealtimeEngine:
         self._track_writer.writerow({k: (f"{v:.10f}" if isinstance(v, float) else v) for k, v in row.items()})
         self._track_fh.flush()
 
-    def _orders(self, w: np.ndarray) -> dict | None:
+    def _orders(self, w: np.ndarray, pre: dict | None = None) -> dict | None:
         paper = self.state["paper"]
         last = np.asarray(paper["last_orders"]) if paper["last_orders"] is not None else None
         turnover = float(np.abs(w - last).sum()) if last is not None else float(np.abs(w).sum())
@@ -643,6 +681,8 @@ class RealtimeEngine:
                     "gross": float(np.abs(w).sum()), "net": float(w.sum()), "n_long": int((w > 0).sum()),
                     "n_short": int((w < 0).sum()), "turnover_vs_last_orders": turnover,
                     "risk_scale": float(self.state["risk"]["scale"])}
+        if pre is not None:
+            manifest["pretrade"] = {"status": pre["status"], "binding": pre["binding"]}
         atomic_write_json(out / "latest_orders.json", manifest, compact=True)
         paper["last_orders"] = w.tolist()
         return {k: manifest[k] for k in ("n_long", "n_short", "gross", "turnover_vs_last_orders")}
@@ -839,6 +879,19 @@ def write_realtime_report(eng: RealtimeEngine) -> Path:
               f"{_f(live['max_drawdown'], 1, True)} | {_f(live['hit_rate'], 0, True)} | {_f(live['total_cost'], 2, True)} |"]
     else:
         L.append("No realised bars yet.")
+    pt = st.get("pretrade") or {}
+    kill = kill_status(eng.state_dir)
+    if kill or limits_enabled(eng.cfg.limits) or pt.get("halted_bars"):
+        lim = eng.cfg.limits
+        L += ["", "## Pre-trade controls", ""]
+        if kill:
+            L.append(f"**KILL SWITCH ON** ({kill['action']}): {kill['reason'] or 'no reason given'}. "
+                     f"Remove it with `alphaswarm resume --state {eng.state_dir}`.")
+        on = [f"{k} {v:g}" for k, v in (("max_weight", lim.max_weight), ("max_gross", lim.max_gross),
+                                         ("max_participation", lim.max_participation),
+                                         ("max_turnover", lim.max_turnover)) if v > 0]
+        L.append(f"Limits: {', '.join(on) if on else 'none'} · a limit bound on {pt.get('binding_bars', 0)} bar(s) · "
+                 f"halted on {pt.get('halted_bars', 0)} bar(s).")
     L += ["", "## Portfolio in force", ""]
     if champ:
         L.append(f"Version **{champ['version']}** since {champ['deployed_at']} ({champ['reason']}).")
@@ -847,7 +900,8 @@ def write_realtime_report(eng: RealtimeEngine) -> Path:
     else:
         L.append("None yet: flat until background research deploys a portfolio.")
     ev = [e for e in st["events"] if e["kind"] in ("research", "research_failed", "promoted", "pruned", "halted",
-                                                   "retired", "derisk", "rerisk")]
+                                                   "retired", "derisk", "rerisk", "kill_switch",
+                                                   "kill_switch_released", "limits_binding", "limits_clear")]
     if ev:
         L += ["", "## Events", ""]
         for e in ev[-40:]:

@@ -33,7 +33,18 @@ def test_collect_reads_engine_state(state):
     assert d["portfolio"]["factors"], "a deployed portfolio"
     assert d["positions"]["longs"] and d["positions"]["shorts"]
     assert d["latency_ms"]["p50"] > 0
+    assert d["kill"] is None
     json.dumps(d)  # strict JSON
+
+
+def test_kill_switch_shows_on_the_dashboard(tmp_path):
+    from alphaswarm.cli import main
+
+    assert main(["halt", "--state", str(tmp_path), "--reason", "desk review", "--freeze"]) == 0
+    k = collect(tmp_path)["kill"]
+    assert k["action"] == "freeze" and k["reason"] == "desk review"
+    assert main(["resume", "--state", str(tmp_path)]) == 0
+    assert collect(tmp_path)["kill"] is None
 
 
 def test_server_routes(state):
