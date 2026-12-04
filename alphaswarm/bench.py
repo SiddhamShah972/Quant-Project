@@ -63,6 +63,28 @@ def run_bench(n_assets: int = 300, n_days: int = 2000, n_hypotheses: int = 30, b
             log(f"  {b:6s}: {1000 * sec:8.1f} ms/hypothesis  ({1 / sec:6.1f}/s)  {'ok' if agree else 'MISMATCH'}")
     finally:
         ops.set_backend(prev)
+    from .expr import gpu
+
+    if gpu.cuda_available():
+        ops.set_backend("numba" if kernels.HAVE_NUMBA else "numpy")
+        ctx = EvalContext(universe=uni, groups=panel.groups, min_assets=20)
+        cpu_ev = Evaluator(panel.fields, ctx, cache_bytes=512 * 2**20)
+        cpu_bt = Backtester(panel.forward_returns(1), uni, ctx, BacktestConfig())
+        for dtype in (np.float32, np.float64):
+            g_ev = gpu.GpuEvaluator(panel.fields, ctx, dtype=dtype)
+            g_bt = gpu.GpuBacktester(panel.forward_returns(1), uni, ctx, BacktestConfig(), dtype=dtype)
+            res = gpu.calibrate(cpu_ev, cpu_bt, g_ev, g_bt, nodes, log=None)
+            name = f"cuda-{np.dtype(dtype).name}"
+            if "gpu_ms" in res:
+                results[name] = {"ms_per_hypothesis": res["gpu_ms"], "hypotheses_per_s": 1000 / res["gpu_ms"],
+                                 "agrees": res["agrees"]}
+                log(f"  {name}: {res['gpu_ms']:8.1f} ms/hypothesis  ({1000 / res['gpu_ms']:6.1f}/s)  "
+                    f"{'ok' if res['agrees'] else 'MISMATCH'}")
+            else:
+                log(f"  {name}: {res['reason']}")
+        ops.set_backend(prev)
+    else:
+        log("  cuda  : no CUDA GPU detected (install the NVIDIA driver + CUDA toolkit to enable)")
     ok = {b: r for b, r in results.items() if r["agrees"]}
     best = min(ok, key=lambda b: ok[b]["ms_per_hypothesis"])
     base = results["numpy"]["ms_per_hypothesis"]

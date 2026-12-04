@@ -27,6 +27,13 @@ def _table(headers: list[str], rows: list[list[str]]) -> str:
     return "\n".join(out)
 
 
+def _compute_text(swarm) -> str:
+    c = getattr(swarm, "compute", None) or {}
+    cpu = {"numba": "compiled multicore kernels (numba)", "numpy": "NumPy"}.get(c.get("cpu"), c.get("cpu", "?"))
+    gpu = "screening on GPU" if c.get("gpu") else "GPU not used"
+    return f"{cpu}; {gpu} ({c.get('gpu_reason', '')})"
+
+
 def write_report(swarm, holdout: dict | None, out_dir: str | Path | None = None) -> Path:
     out = Path(out_dir or swarm.state_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -55,6 +62,7 @@ def write_report(swarm, holdout: dict | None, out_dir: str | Path | None = None)
             ["Test (holdout)", f"{seg['test'][0]} → {seg['test'][1]} ({seg['test'][2]} days)"],
             ["Execution", f"delay {cfg.backtest.delay} day(s), cost {cfg.backtest.cost_bps} bps per unit traded, "
                           f"{cfg.backtest.neutralize}-neutral, dollar-neutral, gross 1"],
+            ["Compute", _compute_text(swarm)],
             ["Critic", f"val Sharpe ≥ {cfg.critic.min_val_sharpe}, DSR ≥ {cfg.critic.min_dsr}, "
                        f"max abs corr to library ≤ {cfg.critic.max_corr}, cost drag ≤ {cfg.critic.max_cost_drag:.0%}"],
         ],

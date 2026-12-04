@@ -13,6 +13,7 @@ dependencies = ["numpy>=1.24", "pandas>=2.0"]
 
 [project.optional-dependencies]
 fast = ["numba>=0.60"]
+gpu = ["numba>=0.60"]  # plus the NVIDIA driver + CUDA toolkit (e.g. conda install cudatoolkit)
 llm = ["anthropic>=0.70"]
 yahoo = ["yfinance>=0.2"]
 parquet = ["pyarrow>=14"]

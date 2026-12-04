@@ -34,12 +34,21 @@ from .data.panel import MarketPanel, build_universe
 from .data.synthetic import generate_market
 from .expr.evaluator import Evaluator
 from .expr.nodes import parse
-from .expr.ops import EvalContext, cs_rank
+from .expr.ops import EvalContext, cs_rank, get_backend, set_backend
 from .memory import KnowledgeBase, ResultStore
 
 log = logging.getLogger("alphaswarm")
 
 __all__ = ["Swarm", "load_panel"]
+
+
+def _select_cpu_backend(choice: str) -> None:
+    from .expr import kernels
+
+    if choice == "numpy" or (choice == "auto" and not kernels.HAVE_NUMBA):
+        set_backend("numpy")
+    else:
+        set_backend("numba")  # raises with a clear message if numba is missing and was requested
 
 
 def load_panel(dcfg: DataConfig) -> MarketPanel:
@@ -79,6 +88,7 @@ class Swarm:
         self.cfg = cfg
         self.deploy = deploy
         set_periods_per_year(cfg.backtest.bars_per_year)
+        _select_cpu_backend(cfg.compute.cpu)
         self.full_panel = panel if panel is not None else load_panel(cfg.data)
         self.state_dir = Path(cfg.state_dir)
         self.kb = kb if kb is not None else KnowledgeBase(self.state_dir)
@@ -113,6 +123,8 @@ class Swarm:
             max_depth=scfg.max_depth,
             llm_share=0.25 if cfg.llm.enabled else 0.0,
         )
+        self.compute = {"cpu": get_backend(), "gpu": False, "gpu_reason": "not requested"}
+        s_ev, s_bt = self._maybe_gpu(screen, uni[:screen_end], s_ctx, s_ev, s_bt)
         self.run_id = time.strftime("%Y%m%d-%H%M%S")
         self.bus = MessageBus(self.state_dir / "messages.jsonl")
         self.ctx = SwarmContext(
@@ -184,6 +196,45 @@ class Swarm:
             self.evaluator.close()
             self.bus.close()
         return self.history
+
+    def _maybe_gpu(self, screen, uni, s_ctx, s_ev, s_bt):
+        """Move hypothesis screening to the GPU only if it is available, correct and faster."""
+        cc = self.cfg.compute
+        if cc.gpu == "off":
+            return s_ev, s_bt
+        from .expr import gpu
+
+        if not gpu.cuda_available():
+            self.compute["gpu_reason"] = "no CUDA GPU detected"
+            return s_ev, s_bt
+        cells = screen.T * screen.N
+        if cc.gpu == "auto" and cells < cc.gpu_min_cells:
+            self.compute["gpu_reason"] = f"panel too small for the GPU to pay off ({cells:,} < {cc.gpu_min_cells:,} cells)"
+            return s_ev, s_bt
+        cached = self.kb.meta.get("gpu_calibration")
+        dtype = np.float32 if cc.gpu_dtype == "float32" else np.float64
+        try:
+            g_ev = gpu.GpuEvaluator(screen.fields, s_ctx, cache_bytes=cc.gpu_cache_mb * 2**20, dtype=dtype)
+            g_bt = gpu.GpuBacktester(screen.forward_returns(self.cfg.backtest.delay), uni, s_ctx, self.cfg.backtest,
+                                     dtype=dtype)
+        except Exception as exc:
+            self.compute["gpu_reason"] = f"GPU initialisation failed: {exc}"
+            return s_ev, s_bt
+        if cached and cached.get("dtype") == cc.gpu_dtype and 0.5 <= cells / max(cached["cells"], 1) <= 2:
+            res = cached  # reuse the calibration for similar-sized panels
+        else:
+            from .expr.grammar import Grammar, GrammarLimits
+
+            g = Grammar(field_units=dict(screen.field_units), limits=GrammarLimits(), has_groups=screen.groups is not None)
+            rng = np.random.default_rng(12345)
+            nodes = [g.random_tree(rng) for _ in range(max(1, cc.gpu_calibration_hypotheses))]
+            res = gpu.calibrate(s_ev, s_bt, g_ev, g_bt, nodes, cc.gpu_min_speedup, cc.gpu_min_agreement,
+                                log=log.info)
+            res.update({"cells": cells, "dtype": cc.gpu_dtype})
+            self.kb.meta["gpu_calibration"] = res
+        use = res["use_gpu"] or (cc.gpu == "on" and res.get("agrees", False))
+        self.compute.update({"gpu": bool(use), "gpu_reason": res["reason"], "gpu_speedup": res.get("speedup")})
+        return (g_ev, g_bt) if use else (s_ev, s_bt)
 
     def _materialize(self, key: str, expr: str):
         """Full train + validation series for a hypothesis screened on training rows only."""

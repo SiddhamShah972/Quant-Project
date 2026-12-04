@@ -24,6 +24,7 @@ __all__ = [
     "LLMConfig",
     "AutopilotConfig",
     "RealtimeConfig",
+    "ComputeConfig",
     "RunConfig",
 ]
 
@@ -140,6 +141,18 @@ class RealtimeConfig:
 
 
 @dataclass
+class ComputeConfig:
+    cpu: str = "auto"  # auto (compiled numba kernels when installed) | numba | numpy
+    gpu: str = "auto"  # auto: calibrate and use only if correct and faster | on | off
+    gpu_dtype: str = "float32"  # consumer GPUs (e.g. GTX 1650) run float64 at 1/32 speed
+    gpu_min_cells: int = 2_000_000  # below dates x assets of this, CPU kernels win on launch overhead
+    gpu_min_speedup: float = 1.3
+    gpu_min_agreement: float = 0.85  # share of calibration hypotheses whose GPU backtest must match the CPU
+    gpu_cache_mb: int = 1024  # GPU memory for cached intermediate results
+    gpu_calibration_hypotheses: int = 8
+
+
+@dataclass
 class RunConfig:
     data: DataConfig = field(default_factory=DataConfig)
     universe: UniverseConfig = field(default_factory=UniverseConfig)
@@ -151,6 +164,7 @@ class RunConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
     realtime: RealtimeConfig = field(default_factory=RealtimeConfig)
+    compute: ComputeConfig = field(default_factory=ComputeConfig)
     state_dir: str = "runs/default"
     cache_mb: int = 512  # sub-expression cache budget per evaluator
 
