@@ -20,9 +20,40 @@ from typing import Callable
 
 import numpy as np
 
-__all__ = ["EvalContext", "OpSpec", "OPS", "UNITS", "MAX_WINDOW"]
+from . import kernels as _K
+
+__all__ = ["EvalContext", "OpSpec", "OPS", "UNITS", "MAX_WINDOW", "set_backend", "get_backend"]
 
 MAX_WINDOW = 252
+
+_STATE = {"backend": "numba" if _K.HAVE_NUMBA else "numpy"}
+
+
+def set_backend(name: str) -> None:
+    """Select ``"numba"`` (compiled, multicore) or ``"numpy"`` (reference) kernels."""
+    if name not in ("numba", "numpy"):
+        raise ValueError(f"unknown backend {name!r}")
+    if name == "numba" and not _K.HAVE_NUMBA:
+        raise RuntimeError("numba is not installed (pip install numba)")
+    _STATE["backend"] = name
+
+
+def get_backend() -> str:
+    return _STATE["backend"]
+
+
+def _fast() -> bool:
+    return _STATE["backend"] == "numba"
+
+
+def _c(a: np.ndarray) -> np.ndarray:
+    return np.ascontiguousarray(a, dtype=np.float64)
+
+
+def _uni(ctx, shape=None) -> tuple[np.ndarray, bool]:
+    if ctx.universe is None:
+        return np.ones(shape, dtype=np.bool_), False
+    return np.ascontiguousarray(ctx.universe, dtype=np.bool_), True
 UNITS = ("price", "volume", "dimensionless")
 
 
@@ -159,6 +190,8 @@ def ts_delta(ctx, x, d):
 
 
 def ts_sum(ctx, x, d):
+    if _fast():
+        return _K.ts_sum(_c(x), int(d))
     valid = np.isfinite(x)
     c0 = _first_valid(x)
     xz = np.where(valid, x - c0, 0.0)
@@ -173,20 +206,42 @@ def ts_mean(ctx, x, d):
 
 
 def _rolling_var(x: np.ndarray, d: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Rolling sample variance, full-window mask and window mean.
+
+    Small windows use an exact two-pass computation (the cumulative-sum formula
+    loses precision when consecutive values are close); larger windows use
+    centred cumulative sums.
+    """
+    T = x.shape[0]
     valid = np.isfinite(x)
-    xc = np.where(valid, x - _first_valid(x), 0.0)
-    s1 = _roll(xc, d)
-    s2 = _roll(xc * xc, d)
-    n = _roll(valid.astype(np.float64), d)
-    var = (s2 - s1 * s1 / d) / (d - 1)
-    full = n >= d - 0.5
-    # treat numerically-zero variance as exactly zero
-    tiny = var <= 1e-10 * np.maximum(s2 / d, 1e-300)
+    full = _roll(valid.astype(np.float64), d) >= d - 0.5
+    if d <= 10:
+        xz = np.where(valid, x, 0.0)
+        s1 = np.zeros_like(xz)
+        for k in range(min(d, T)):
+            s1[k:] += xz[: T - k] if k else xz
+        mean = s1 / d
+        m2 = np.zeros_like(xz)
+        for k in range(min(d, T)):
+            dev = (xz[: T - k] if k else xz) - mean[k:]
+            m2[k:] += dev * dev
+        var = m2 / (d - 1)
+    else:
+        c0 = _first_valid(x)
+        xc = np.where(valid, x - c0, 0.0)
+        s1 = _roll(xc, d)
+        s2 = _roll(xc * xc, d)
+        var = (s2 - s1 * s1 / d) / (d - 1)
+        mean = s1 / d + c0
+    # numerically-zero variance (relative to the window's raw second moment) counts as zero
+    tiny = var <= 1e-13 * (np.abs(var) + mean * mean)
     var = np.where(tiny, 0.0, np.maximum(var, 0.0))
-    return var, full, s1 / d
+    return var, full, mean
 
 
 def ts_std(ctx, x, d):
+    if _fast() and d >= 2:
+        return _K.ts_moments(_c(x), int(d), False)
     if d < 2:
         return _nan_like(x)
     var, full, _ = _rolling_var(x, d)
@@ -196,18 +251,21 @@ def ts_std(ctx, x, d):
 
 
 def ts_zscore(ctx, x, d):
+    if _fast() and d >= 2:
+        return _K.ts_moments(_c(x), int(d), True)
     if d < 2:
         return _nan_like(x)
-    var, full, mean_c = _rolling_var(x, d)
-    centred = x - _first_valid(x)
+    var, full, mean = _rolling_var(x, d)
     with np.errstate(divide="ignore", invalid="ignore"):
-        out = (centred - mean_c) / np.sqrt(var)
+        out = (x - mean) / np.sqrt(var)
     out[~full | (var <= 0)] = np.nan
     return _clean(out)
 
 
 def ts_rank(ctx, x, d):
     """Rank of today's value inside the trailing window, centred to [-0.5, 0.5]."""
+    if _fast() and d >= 2:
+        return _K.ts_rank(_c(x), int(d))
     if d < 2:
         return _nan_like(x)
     T = x.shape[0]
@@ -230,6 +288,8 @@ def ts_decay(ctx, x, d):
     Uses sum_j (j - (t-d)) x_j = (C2_t - C2_{t-d}) - (t-d) (C1_t - C1_{t-d}) with
     C1 = cumsum(x), C2 = cumsum(j * x), so the cost does not depend on ``d``.
     """
+    if _fast():
+        return _K.ts_decay(_c(x), int(d))
     T = x.shape[0]
     valid = np.isfinite(x)
     c0 = _first_valid(x)
@@ -269,26 +329,51 @@ def _ts_extreme(x, d, fn):
 
 
 def ts_min(ctx, x, d):
+    if _fast() and d > 1:
+        return _K.ts_extreme(_c(x), int(d), False)
     return _ts_extreme(x, d, np.minimum)
 
 
 def ts_max(ctx, x, d):
+    if _fast() and d > 1:
+        return _K.ts_extreme(_c(x), int(d), True)
     return _ts_extreme(x, d, np.maximum)
 
 
 def ts_corr(ctx, x, y, d):
+    if _fast() and d >= 3:
+        return _K.ts_corr(_c(x), _c(y), int(d))
     if d < 3:
         return _nan_like(x)
     valid = np.isfinite(x) & np.isfinite(y)
-    xc = np.where(valid, x - _first_valid(np.where(valid, x, np.nan)), 0.0)
-    yc = np.where(valid, y - _first_valid(np.where(valid, y, np.nan)), 0.0)
     n = _roll(valid.astype(np.float64), d)
-    sx, sy = _roll(xc, d), _roll(yc, d)
-    sxx, syy, sxy = _roll(xc * xc, d), _roll(yc * yc, d), _roll(xc * yc, d)
-    vx = sxx - sx * sx / d
-    vy = syy - sy * sy / d
-    cov = sxy - sx * sy / d
-    bad = (n < d - 0.5) | (vx <= 1e-9 * np.maximum(sxx, 1e-300)) | (vy <= 1e-9 * np.maximum(syy, 1e-300))
+    if d <= 10:  # exact two-pass for small windows
+        T = x.shape[0]
+        xz, yz = np.where(valid, x, 0.0), np.where(valid, y, 0.0)
+        sx, sy = np.zeros_like(xz), np.zeros_like(yz)
+        for k in range(min(d, T)):
+            sx[k:] += xz[: T - k] if k else xz
+            sy[k:] += yz[: T - k] if k else yz
+        mx, my = sx / d, sy / d
+        vx, vy, cov = np.zeros_like(xz), np.zeros_like(xz), np.zeros_like(xz)
+        for k in range(min(d, T)):
+            a = (xz[: T - k] if k else xz) - mx[k:]
+            b = (yz[: T - k] if k else yz) - my[k:]
+            vx[k:] += a * a
+            vy[k:] += b * b
+            cov[k:] += a * b
+    else:
+        cx = _first_valid(np.where(valid, x, np.nan))
+        cy = _first_valid(np.where(valid, y, np.nan))
+        xc = np.where(valid, x - cx, 0.0)
+        yc = np.where(valid, y - cy, 0.0)
+        sx, sy = _roll(xc, d), _roll(yc, d)
+        sxx, syy, sxy = _roll(xc * xc, d), _roll(yc * yc, d), _roll(xc * yc, d)
+        vx = sxx - sx * sx / d
+        vy = syy - sy * sy / d
+        cov = sxy - sx * sy / d
+        mx, my = sx / d + cx, sy / d + cy
+    bad = (n < d - 0.5) | (vx <= 1e-12 * (np.abs(vx) + d * mx * mx)) | (vy <= 1e-12 * (np.abs(vy) + d * my * my))
     with np.errstate(divide="ignore", invalid="ignore"):
         out = cov / np.sqrt(vx * vy)
     out[bad] = np.nan
@@ -306,6 +391,9 @@ def cs_rank(ctx, x):
     Missing values are filled with +inf before sorting (NumPy sorts NaN-laden
     rows ~5x slower) and excluded from tie detection.
     """
+    if _fast():
+        u, has = _uni(ctx, x.shape)
+        return _K.cs_rank(_c(x), u, has, int(ctx.min_assets))
     T, N = x.shape
     valid = np.isfinite(x)
     if ctx.universe is not None:
@@ -338,6 +426,9 @@ def cs_rank(ctx, x):
 
 
 def cs_demean(ctx, x):
+    if _fast():
+        u, has = _uni(ctx, x.shape)
+        return _K.cs_moments(_c(x), u, has, int(ctx.min_assets), 0)
     x = _cs_input(ctx, x)
     valid = np.isfinite(x)
     n = valid.sum(axis=1, keepdims=True)
@@ -349,6 +440,9 @@ def cs_demean(ctx, x):
 
 
 def cs_zscore(ctx, x):
+    if _fast():
+        u, has = _uni(ctx, x.shape)
+        return _K.cs_moments(_c(x), u, has, int(ctx.min_assets), 1)
     x = _cs_input(ctx, x)
     valid = np.isfinite(x)
     n = valid.sum(axis=1, keepdims=True)
@@ -367,6 +461,10 @@ def grp_demean(ctx, x):
     oh = ctx.onehot()
     if oh is None or oh.shape[1] == 0:
         return cs_demean(ctx, x)
+    if _fast():
+        u, has = _uni(ctx, x.shape)
+        cols = np.ascontiguousarray(ctx.group_columns(), dtype=np.int64)
+        return _K.grp_demean(_c(x), u, has, cols, int(oh.shape[1]), int(ctx.min_assets))
     x = _cs_input(ctx, x)
     valid = np.isfinite(x)
     sums = np.where(valid, x, 0.0) @ oh

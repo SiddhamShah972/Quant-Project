@@ -225,11 +225,14 @@ class KnowledgeBase:
 class ResultStore:
     """Daily series of evaluated factors for the current run (bounded memory)."""
 
-    def __init__(self, segments: Segments, capacity: int = 4000):
+    def __init__(self, segments: Segments, capacity: int = 4000, materializer=None):
         self.seg = segments
         self.capacity = capacity
         self._runs: dict[str, dict] = {}
         self._protected: set[str] = set()
+        # computes the full (train + validation) series on demand for entries that
+        # were only screened on training rows: fn(key, expr) -> FactorRun
+        self.materializer = materializer
 
     def __contains__(self, key: str) -> bool:
         return key in self._runs
@@ -285,4 +288,9 @@ class ResultStore:
 
     def sealed(self, key: str) -> FactorRun:
         """Train + validation rows: for the critic and portfolio agent only."""
+        r = self._runs[key]
+        if len(r["pnl_gross"]) < self.seg.validation.stop:
+            if self.materializer is None:
+                raise RuntimeError(f"{key}: only screened on training rows and no materializer is set")
+            self.put(key, r["expr"], self.materializer(key, r["expr"]), r["fitness"])
         return self._run(key, self.seg.validation.stop)

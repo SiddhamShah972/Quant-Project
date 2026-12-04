@@ -12,7 +12,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ..expr.ops import EvalContext, cs_rank, grp_demean
+from ..expr import kernels as _K
+from ..expr.ops import EvalContext, _uni, cs_rank, get_backend, grp_demean
 from .metrics import ANN, finite, max_drawdown, rowwise_corr, sharpe
 
 __all__ = ["BacktestConfig", "SplitConfig", "Segments", "make_segments", "FactorRun", "Backtester", "smooth_weights"]
@@ -113,7 +114,18 @@ class Backtester:
         self.fwd_rank = cs_rank(ctx, self.fwd)
         self._live_rows = np.isfinite(self.fwd).sum(axis=1) >= cfg.min_assets
 
-    def weights(self, signal: np.ndarray) -> np.ndarray:
+    def _kernel(self, signal: np.ndarray):
+        u, has = _uni(self.ctx, signal.shape)
+        sector = self.cfg.neutralize == "sector" and self.ctx.groups is not None and self.ctx.onehot().shape[1] > 0
+        cols = np.ascontiguousarray(self.ctx.group_columns() if sector else np.zeros(signal.shape[1]), dtype=np.int64)
+        ng = int(self.ctx.onehot().shape[1]) if sector else 1
+        return _K.backtest_core(np.ascontiguousarray(signal, dtype=np.float64), u, has, cols, ng, sector,
+                                self.fwd, self.fwd_rank, int(self.cfg.min_assets))
+
+    def weights(self, signal: np.ndarray):
+        """Dollar-neutral, gross-1 target weights for every date (and the signal ranks when available)."""
+        if get_backend() == "numba":
+            return self._kernel(signal)[0], None
         r = cs_rank(self.ctx, signal)  # universe-restricted, centred ranks
         return self._weights_from_rank(r), r
 
@@ -133,6 +145,13 @@ class Backtester:
         return w
 
     def run(self, signal: np.ndarray, weights: np.ndarray | None = None) -> FactorRun:
+        if weights is None and get_backend() == "numba":
+            _, pnl, turnover, ic, cov, active = self._kernel(signal)
+            ok = active & self._live_rows
+            cost = turnover * self.cfg.cost_bps / 1e4
+            nan = np.nan
+            return FactorRun(pnl_gross=np.where(ok, pnl, nan), cost=np.where(ok, cost, nan),
+                             turnover=np.where(ok, turnover, nan), ic=np.where(ok, ic, nan), coverage=cov)
         if weights is None:
             w, r = self.weights(signal)
         else:
@@ -163,6 +182,8 @@ def smooth_weights(w: np.ndarray, halflife: float) -> np.ndarray:
     if not halflife or halflife <= 0:
         return w
     a = 1.0 - 0.5 ** (1.0 / halflife)
+    if get_backend() == "numba":
+        return _K.smooth_weights(np.ascontiguousarray(w, dtype=np.float64), float(a))
     out = np.empty_like(w)
     cur = np.zeros(w.shape[1])
     for t in range(w.shape[0]):

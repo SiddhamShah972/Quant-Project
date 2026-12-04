@@ -12,10 +12,11 @@ license = { text = "MIT" }
 dependencies = ["numpy>=1.24", "pandas>=2.0"]
 
 [project.optional-dependencies]
+fast = ["numba>=0.60"]
 llm = ["anthropic>=0.70"]
 yahoo = ["yfinance>=0.2"]
 parquet = ["pyarrow>=14"]
-dev = ["pytest>=7"]
+dev = ["pytest>=7", "numba>=0.60"]
 
 [project.scripts]
 alphaswarm = "alphaswarm.cli:main"

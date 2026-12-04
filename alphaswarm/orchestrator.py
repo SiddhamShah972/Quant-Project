@@ -90,7 +90,14 @@ class Swarm:
 
         self.segments = make_segments(self.full_panel.T, cfg.split, cfg.backtest.delay)
         search = self.full_panel.slice(0, self.segments.search_end)
-        uni, ectx, ev, bt = _eval_stack(search, cfg, cfg.cache_mb * 2**20)
+        cache = cfg.cache_mb * 2**20
+        uni, ectx, ev, bt = _eval_stack(search, cfg, cache // 4)
+        # screening stack: training rows + the 1 + delay rows their forward returns need
+        screen_end = min(self.segments.train.stop + 1 + cfg.backtest.delay, search.T)
+        screen = search.slice(0, screen_end)
+        s_ctx = EvalContext(universe=uni[:screen_end], groups=search.groups, min_assets=cfg.backtest.min_assets)
+        s_ev = Evaluator(screen.fields, s_ctx, cache_bytes=cache - cache // 4)
+        s_bt = Backtester(screen.forward_returns(cfg.backtest.delay), uni[:screen_end], s_ctx, cfg.backtest)
         if uni[self.segments.train].sum(axis=1).mean() < cfg.backtest.min_assets:
             raise ValueError(
                 "fewer tradable names per day than backtest.min_assets: relax the universe filters or add assets"
@@ -109,8 +116,9 @@ class Swarm:
         self.bus = MessageBus(self.state_dir / "messages.jsonl")
         self.ctx = SwarmContext(
             cfg=cfg, panel=search, segments=self.segments, universe=uni, evaluator=ev, backtester=bt,
-            store=ResultStore(self.segments), kb=self.kb, policy=policy, run_id=self.run_id,
-            rng=np.random.default_rng(scfg.seed + len(self.kb.meta.get("runs", []))),
+            store=ResultStore(self.segments, materializer=self._materialize), kb=self.kb, policy=policy,
+            run_id=self.run_id, rng=np.random.default_rng(scfg.seed + len(self.kb.meta.get("runs", []))),
+            screen_evaluator=s_ev, screen_backtester=s_bt,
         )
         c = self.ctx
         self.researcher = ResearchAgent(self.bus, c)
@@ -176,6 +184,10 @@ class Swarm:
             self.bus.close()
         return self.history
 
+    def _materialize(self, key: str, expr: str):
+        """Full train + validation series for a hypothesis screened on training rows only."""
+        return self.ctx.backtester.run(factor_signal(self.ctx.evaluator, expr))
+
     def release(self) -> None:
         """Free memory now: drop caches and break agent <-> bus reference cycles.
 
@@ -185,6 +197,9 @@ class Swarm:
         grows by hundreds of MB per research run.
         """
         self.ctx.evaluator.clear()
+        if self.ctx.screen_evaluator is not None:
+            self.ctx.screen_evaluator.clear()
+        self.ctx.store.materializer = None
         self.ctx.store._runs.clear()
         self.ctx.store._protected.clear()
         self.bus.close()

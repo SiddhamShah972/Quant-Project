@@ -53,6 +53,10 @@ class SwarmContext:
     run_id: str
     rng: np.random.Generator
     round: int = 0
+    # screening stack: training rows only (+ the rows forward returns need). Research
+    # agents only ever use training statistics, so this is ~40% less work per hypothesis.
+    screen_evaluator: Evaluator | None = None
+    screen_backtester: Backtester | None = None
     extras: dict = field(default_factory=dict)
 
 

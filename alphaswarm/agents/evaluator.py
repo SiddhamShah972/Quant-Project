@@ -57,7 +57,7 @@ class EvaluatorAgent(Agent):
         t0 = time.perf_counter()
         prepared = [self._prepare(c, msg.sender) for c in msg.payload.get("candidates", [])]
         todo = [p for p in prepared if "signal" in p]
-        bt = self.ctx.backtester
+        bt = self.ctx.screen_backtester or self.ctx.backtester
 
         def job(p):
             try:
@@ -88,7 +88,7 @@ class EvaluatorAgent(Agent):
         p = self._prepare(cand, proposer)
         if "signal" in p:
             try:
-                p["run"] = self.ctx.backtester.run(p["signal"])
+                p["run"] = (self.ctx.screen_backtester or self.ctx.backtester).run(p["signal"])
             except Exception as exc:
                 p["run"] = exc
         return self._finish(p)
@@ -118,7 +118,7 @@ class EvaluatorAgent(Agent):
             return {"base": base, "status": "duplicate"}
         core = strip_neg(node)
         try:
-            sig = ctx.evaluator.evaluate(core)
+            sig = (ctx.screen_evaluator or ctx.evaluator).evaluate(core)
         except Exception as exc:
             return {"base": base, "status": "invalid", "error": f"{type(exc).__name__}: {exc}"}
         return {"base": base, "key": key, "core": core, "signal": sig}
