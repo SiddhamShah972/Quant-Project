@@ -27,6 +27,7 @@ __all__ = [
     "hypothesis_key",
     "is_degenerate",
     "leaf",
+    "lookback",
 ]
 
 
@@ -311,3 +312,19 @@ def is_degenerate(node: Node) -> bool:
         if n.op in ("ts_rank", "ts_zscore", "ts_std", "ts_corr") and n.window is not None and n.window < 3:
             return True
     return False
+
+
+def lookback(node: Node) -> int:
+    """Rows of history (before the current one) the expression's latest value depends on.
+
+    ``ts_delay``/``ts_delta`` reach back ``d`` rows; other windowed operators
+    ``d - 1``; element-wise and cross-sectional operators add nothing.
+    """
+    if node.is_leaf:
+        return 1 if node.op == "returns" else 0  # returns use the previous close
+    inner = max(lookback(c) for c in node.children)
+    if node.op in ("ts_delay", "ts_delta"):
+        return inner + node.window
+    if node.window is not None:
+        return inner + node.window - 1
+    return inner

@@ -160,11 +160,15 @@ if HAVE_NUMBA:
                 v = x[t, j]
                 lt = 0
                 le = 0
+                scale = 0.0
+                for k in range(t - d + 1, t + 1):
+                    scale = max(scale, abs(x[k, j]))
+                tol = 1e-12 * scale  # ties up to floating-point noise relative to the window
                 for k in range(t - d + 1, t):
                     u = x[k, j]
-                    if u < v:
+                    if u < v - tol:
                         lt += 1
-                    if u <= v:
+                    if u <= v + tol:
                         le += 1
                 out[t, j] = (lt + le) / denom - 0.5
         return out

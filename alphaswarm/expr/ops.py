@@ -25,6 +25,7 @@ from . import kernels as _K
 __all__ = ["EvalContext", "OpSpec", "OPS", "UNITS", "MAX_WINDOW", "set_backend", "get_backend"]
 
 MAX_WINDOW = 252
+_TIE_RTOL = 1e-12  # relative tolerance for treating two values as tied in time-series ranks
 
 _STATE = {"backend": "numba" if _K.HAVE_NUMBA else "numpy"}
 
@@ -273,10 +274,14 @@ def ts_rank(ctx, x, d):
     full = _roll(valid.astype(np.float64), d) >= d - 0.5
     lt = np.zeros(x.shape, dtype=np.float64)
     le = np.zeros(x.shape, dtype=np.float64)
+    # values equal up to floating-point noise (relative to the window's magnitude) are ties;
+    # keeps ranks stable whatever the summation order, and identical across backends
+    tol_all = _TIE_RTOL * _ts_extreme(np.abs(x), d, np.maximum)
     for k in range(1, min(d, T)):
         past, cur = x[:-k], x[k:]
-        lt[k:] += past < cur
-        le[k:] += past <= cur
+        tol = tol_all[k:]
+        lt[k:] += past < cur - tol
+        le[k:] += past <= cur + tol
     out = (lt + le) / (2.0 * (d - 1)) - 0.5
     out[~full] = np.nan
     return out

@@ -23,6 +23,7 @@ __all__ = [
     "PortfolioConfig",
     "LLMConfig",
     "AutopilotConfig",
+    "RealtimeConfig",
     "RunConfig",
 ]
 
@@ -119,6 +120,26 @@ class AutopilotConfig:
 
 
 @dataclass
+class RealtimeConfig:
+    """Event-driven operation: every incoming bar is scored and traded within milliseconds;
+    research runs in a background process and hot-swaps the portfolio when it finds better."""
+
+    async_research: bool = True  # research in a separate process (never blocks trading)
+    research_every_bars: int = 20
+    max_research_every_bars: int = 640  # back-off ceiling when research keeps finding nothing
+    monitor_every_bars: int = 5
+    rebalance_threshold: float = 0.0  # emit new orders only if turnover vs. the last orders exceeds this
+    max_history_bars: int = 0  # bars kept in memory (0 = unlimited)
+    research_window_bars: int = 0  # bars given to each research run (0 = autopilot.lookback_days or all)
+    replay_start_bars: int = 1000  # replay mode: bars of history before streaming starts
+    replay_speed: float = 0.0  # replay mode: bars per second (0 = as fast as possible)
+    inbox: str = ""  # directory watched for new bar files (live mode)
+    poll_seconds: float = 0.2
+    checkpoint_every_bars: int = 1
+    live_threads: int = 1  # compute threads for the live decision path (research gets the remaining cores)
+
+
+@dataclass
 class RunConfig:
     data: DataConfig = field(default_factory=DataConfig)
     universe: UniverseConfig = field(default_factory=UniverseConfig)
@@ -129,6 +150,7 @@ class RunConfig:
     portfolio: PortfolioConfig = field(default_factory=PortfolioConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
+    realtime: RealtimeConfig = field(default_factory=RealtimeConfig)
     state_dir: str = "runs/default"
     cache_mb: int = 512  # sub-expression cache budget per evaluator
 

@@ -16,7 +16,7 @@ import math
 import numpy as np
 
 from .analytics.backtest import BacktestConfig, Backtester, smooth_weights
-from .analytics.metrics import finite, sharpe
+from .analytics.metrics import finite, periods_per_year, sharpe
 from .analytics.portfolio import PortfolioSpec, combine, factor_signal
 from .data.panel import MarketPanel, UniverseConfig, build_universe
 from .expr.evaluator import Evaluator
@@ -137,13 +137,13 @@ def health_table(records, panel: MarketPanel, ev: Evaluator, bt: Backtester, win
         def z_score(x):
             n = int(np.isfinite(x).sum())
             sr = sharpe(x)
-            return ((sr - expected) / math.sqrt(252.0 / n), sr) if n >= 20 and np.isfinite(sr) else (0.0, sr)
+            return ((sr - expected) / math.sqrt(periods_per_year() / n), sr) if n >= 20 and np.isfinite(sr) else (0.0, sr)
 
         z, _ = z_score(net[recent])
         z_live, sr_live = 0.0, float("nan")
         acc = getattr(rec, "accepted_through", None)
         if acc:
-            start = int(np.searchsorted(panel.dates, np.datetime64(acc, "D"), side="right"))
+            start = int(np.searchsorted(panel.dates, np.datetime64(acc).astype(panel.dates.dtype), side="right"))
             if start < panel.T:
                 z_live, sr_live = z_score(net[start:])
         status = "ok"

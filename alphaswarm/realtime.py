@@ -1,0 +1,751 @@
+"""Real-time engine: score and trade every bar in milliseconds, research in the background.
+
+Per bar (the *decision path*, timed and reported as latency):
+
+    bar -> validate -> append to history -> book P&L of the position it closes
+        -> score the deployed portfolio on a trailing window -> orders (outbox)
+
+Every few bars (housekeeping, timed separately): factor-health monitoring,
+risk control, research scheduling. Research runs in a separate process on a
+snapshot of the data; when it finishes, its findings are merged into the
+knowledge base and the champion/challenger rule decides whether the new
+portfolio is hot-swapped in at the next bar. Trading never waits for research.
+
+Scoring cost is O(lookback x assets) per bar, independent of how much history
+has accumulated, because every factor only depends on a bounded trailing
+window (see :func:`alphaswarm.expr.nodes.lookback`). The streaming result is
+identical to recomputing the whole history (tested).
+"""
+
+from __future__ import annotations
+
+import csv
+import logging
+import math
+import os
+import shutil
+import tempfile
+import time
+from collections import deque
+from concurrent.futures import Future, ProcessPoolExecutor
+from pathlib import Path
+from typing import Callable, Iterable
+
+import numpy as np
+
+from .agents.operations import TRACK_FIELDS, decide_deployment, live_stats, prune_or_keep, read_track_record
+from .analytics.backtest import BacktestConfig
+from .analytics.metrics import set_periods_per_year
+from .analytics.portfolio import PortfolioSpec, combine
+from .autopilot import _Lock, _f, _spark
+from .config import RunConfig
+from .data.panel import MarketPanel, UniverseConfig, universe_mask
+from .expr.evaluator import Evaluator
+from .expr.nodes import canonical, lookback, parse
+from .expr.ops import EvalContext, cs_rank, grp_demean
+from .live import build_stack, health_table, spec_weights
+from .memory import FactorRecord, KnowledgeBase, atomic_write_json
+
+log = logging.getLogger("alphaswarm.realtime")
+
+__all__ = ["GrowingPanel", "StreamingScorer", "RealtimeEngine", "research_job", "merge_research"]
+
+
+# =============================================================================
+# history that grows bar by bar
+# =============================================================================
+
+
+class GrowingPanel:
+    """Append-only market history with amortised O(1) appends and zero-copy windows."""
+
+    def __init__(self, panel: MarketPanel, max_bars: int = 0, max_abs_return: float = 0.8):
+        self.assets = panel.assets.copy()
+        self.index = {a: i for i, a in enumerate(self.assets)}
+        self.groups = panel.groups
+        self.field_units = dict(panel.field_units)
+        self.max_bars = int(max_bars)
+        self.max_abs_return = max_abs_return
+        T = panel.T
+        cap = max(2 * T, 1024)
+        self._dates = np.empty(cap, dtype=panel.dates.dtype)
+        self._dates[:T] = panel.dates
+        self.fields = {}
+        for k, v in panel.fields.items():
+            a = np.full((cap, panel.N), np.nan)
+            a[:T] = v
+            self.fields[k] = a
+        if "returns" not in self.fields:
+            self.fields["returns"] = np.full((cap, panel.N), np.nan)
+        self.T = T
+        self.total_counts = np.isfinite(panel.close).sum(axis=0).astype(np.int64)  # since inception
+        self.bars_seen = T
+
+    @property
+    def dates(self) -> np.ndarray:
+        return self._dates[: self.T]
+
+    @property
+    def last_ts(self):
+        return self._dates[self.T - 1]
+
+    def _grow(self) -> None:
+        if self.max_bars and self.T >= self.max_bars:  # drop the oldest rows in place, in chunks
+            drop = max(self.T - self.max_bars + 1, self.max_bars // 4)
+            for a in self.fields.values():
+                a[: self.T - drop] = a[drop : self.T]
+            self._dates[: self.T - drop] = self._dates[drop : self.T]
+            self.T -= drop
+            return
+        cap = 2 * self._dates.shape[0]
+        d = np.empty(cap, dtype=self._dates.dtype)
+        d[: self.T] = self._dates[: self.T]
+        self._dates = d
+        for k, a in self.fields.items():
+            b = np.full((cap, a.shape[1]), np.nan)
+            b[: self.T] = a[: self.T]
+            self.fields[k] = b
+
+    def append(self, ts, values: dict[str, np.ndarray]) -> None:
+        if self.T >= self._dates.shape[0] or (self.max_bars and self.T >= self.max_bars):
+            self._grow()
+        t = self.T
+        self._dates[t] = np.datetime64(ts).astype(self._dates.dtype)
+        for k, a in self.fields.items():
+            if k == "returns":
+                continue
+            a[t] = values.get(k, np.full(a.shape[1], np.nan))
+        close, prev = self.fields["close"][t], self.fields["close"][t - 1] if t > 0 else np.full(len(self.assets), np.nan)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            r = close / prev - 1.0
+        r[~np.isfinite(r) | (np.abs(r) > self.max_abs_return)] = np.nan
+        self.fields["returns"][t] = r
+        self.total_counts += np.isfinite(close)
+        self.T += 1
+        self.bars_seen += 1
+
+    def window(self, n: int) -> dict[str, np.ndarray]:
+        lo = max(0, self.T - n)
+        return {k: a[lo : self.T] for k, a in self.fields.items()}
+
+    def to_panel(self, last: int = 0) -> MarketPanel:
+        lo = max(0, self.T - last) if last else 0
+        return MarketPanel(
+            dates=self._dates[lo : self.T].copy(), assets=self.assets.copy(),
+            fields={k: a[lo : self.T].copy() for k, a in self.fields.items()},
+            groups=self.groups, field_units=dict(self.field_units),
+        )
+
+
+# =============================================================================
+# streaming scorer
+# =============================================================================
+
+
+def _row_weights(sig_row, uni_row, groups, sector: bool, min_assets: int) -> np.ndarray:
+    """Dollar-neutral, gross-1 weights for one cross-section (same rule as the backtester)."""
+    ctx = EvalContext(universe=uni_row[None, :], groups=groups, min_assets=min_assets)
+    r = cs_rank(ctx, sig_row[None, :])
+    x = grp_demean(ctx, r) if sector and groups is not None else r
+    x = x[0]
+    valid = np.isfinite(x)
+    w = np.zeros_like(x)
+    if valid.sum() < min_assets:
+        return w
+    x0 = x[valid] - x[valid].mean()
+    gross = np.abs(x0).sum()
+    if gross > 1e-12:
+        w[valid] = x0 / gross
+    return w
+
+
+class StreamingScorer:
+    """Scores a deployed portfolio on the latest bar using only a trailing window."""
+
+    def __init__(self, spec_d: dict, history: GrowingPanel):
+        self.spec_d = spec_d
+        self.spec = PortfolioSpec.from_dict(spec_d)
+        self.ucfg = UniverseConfig(**spec_d.get("universe", {}))
+        self.bcfg = BacktestConfig(**spec_d.get("backtest", {}))
+        fields = set(history.fields)
+        self.lookback = max(lookback(canonical(parse(e, fields))) for e in self.spec.factors)
+        self.window = max(self.lookback + 2, self.ucfg.adv_window + 1, 3)
+        self.sector = self.bcfg.neutralize == "sector" and history.groups is not None
+        self.alpha = 1.0 - 0.5 ** (1.0 / self.spec.halflife) if self.spec.halflife > 0 else None
+        self.cur: np.ndarray | None = None
+        self.groups = history.groups
+
+    def warm(self, history: GrowingPanel) -> None:
+        """Initialise the turnover-smoothing state exactly as a full-history backtest would."""
+        if self.alpha is None:
+            return
+        panel = history.to_panel()
+        spec, _, _, ev, bt = build_stack(self.spec_d, panel)
+        _, w = spec_weights(spec, ev, bt)
+        self.cur = w[-1].copy()
+
+    def score(self, history: GrowingPanel) -> tuple[np.ndarray, np.ndarray]:
+        win = history.window(self.window)
+        close = win["close"]
+        prior = history.total_counts - np.isfinite(close).sum(axis=0)
+        uni = universe_mask(close, win.get("volume"), self.ucfg, prior_counts=prior)
+        ectx = EvalContext(universe=uni, groups=self.groups, min_assets=self.bcfg.min_assets)
+        ev = Evaluator(win, ectx, cache_bytes=128 * 2**20)
+        sig = combine(ev, self.spec.factors, self.spec.weights)[-1]
+        target = _row_weights(sig, uni[-1], self.groups, self.sector, self.bcfg.min_assets)
+        if self.alpha is None:
+            return target, sig
+        if self.cur is None:
+            self.cur = np.zeros_like(target)
+        if np.abs(target).sum() == 0:
+            self.cur = np.zeros_like(target)
+        else:
+            cur = (1 - self.alpha) * self.cur + self.alpha * target
+            g = np.abs(cur).sum()
+            self.cur = cur / g if g > 0 else cur
+        return self.cur.copy(), sig
+
+
+# =============================================================================
+# background research (separate process)
+# =============================================================================
+
+
+def _set_threads(n: int) -> None:
+    try:
+        import numba
+
+        numba.set_num_threads(max(1, min(int(n), numba.config.NUMBA_NUM_THREADS)))
+    except ImportError:  # pragma: no cover
+        pass
+
+
+def research_job(cfg_dict: dict, panel: MarketPanel, state_dir: str, tag: str, champion: dict | None,
+                 rounds: int) -> dict:
+    """Run one research campaign on a snapshot; return what changed (merged by the engine).
+
+    Runs in a child process: it reads the knowledge base from disk, works in a
+    private scratch directory and never writes the live state, so the trading
+    process stays the single writer.
+    """
+    from .orchestrator import Swarm
+    from .report import write_report
+
+    _set_threads(max(1, (os.cpu_count() or 2) - 1))  # leave a core for the live decision path
+    t0 = time.perf_counter()
+    cfg = RunConfig.from_dict(cfg_dict)
+    kb = KnowledgeBase(state_dir)
+    before = {k: (r.status, r.retired_reason) for k, r in kb.library.items()}
+    n_val, views = len(kb.validation_trials), int(kb.meta.get("holdout_views", 0))
+    tmp = Path(tempfile.mkdtemp(prefix="alphaswarm_research_"))
+    try:
+        kb.dir = tmp
+        cfg.state_dir = str(tmp)
+        swarm = Swarm(cfg, panel=panel, kb=kb, deploy=False)
+        hist = swarm.run(rounds=rounds)
+        compare = {}
+        if champion:
+            first = int(np.searchsorted(panel.dates, np.datetime64(champion["deployed_at"]).astype(panel.dates.dtype),
+                                        side="right"))
+            compare["champion"] = (PortfolioSpec.from_dict(champion["spec"]), first)
+        holdout = swarm.evaluate_holdout(compare)
+        out_dir = Path(state_dir) / "research" / tag
+        write_report(swarm, holdout, out_dir)
+        if (tmp / "messages.jsonl").exists():
+            shutil.copy(tmp / "messages.jsonl", out_dir / "messages.jsonl")
+        challenger = None
+        if swarm.final_spec is not None and holdout.get("portfolio"):
+            challenger = {"spec": swarm.spec_record(swarm.final_spec), "test": holdout["portfolio"]["test"]}
+        trials = []
+        if (tmp / "ledger.jsonl").exists():
+            import json
+
+            with open(tmp / "ledger.jsonl", encoding="utf-8") as fh:
+                trials = [json.loads(line) for line in fh if line.strip()]
+        changed = [r.to_dict() for k, r in kb.library.items() if before.get(k) != (r.status, r.retired_reason)]
+        swarm.release()
+        return {
+            "tag": tag,
+            "seconds": round(time.perf_counter() - t0, 1),
+            "accepted": int(sum(h["accepted"] for h in hist)),
+            "hypotheses": int(sum(h["evaluated"] for h in hist)),
+            "trials": trials,
+            "validation_trials": kb.validation_trials[n_val:],
+            "avg_corr": kb.validation_avg_corr,
+            "library": changed,
+            "agent_state": kb.agent_state,
+            "rounds": len(hist),
+            "holdout_views": int(kb.meta.get("holdout_views", 0)) - views,
+            "challenger": challenger,
+            "champion_test": holdout["compare"].get("champion"),
+            "report": str(out_dir / "report.md"),
+        }
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def merge_research(kb: KnowledgeBase, delta: dict) -> None:
+    """Fold a research result into the live knowledge base (live retirements win)."""
+    for rec in delta["trials"]:
+        kb.record_trial(rec)
+    kb.validation_trials.extend(delta["validation_trials"])
+    kb.validation_avg_corr = delta["avg_corr"]
+    for d in delta["library"]:
+        rec = FactorRecord.from_dict(d)
+        cur = kb.library.get(rec.key)
+        if cur is None:
+            kb.add_factor(rec)
+        elif cur.status == "active":
+            if rec.status == "retired":
+                kb.retire(rec.key, rec.retired_reason)
+            else:
+                cur.train, cur.validation = rec.train, rec.validation
+    kb.agent_state.update(delta["agent_state"])
+    kb.meta["rounds_total"] = int(kb.meta.get("rounds_total", 0)) + delta["rounds"]
+    kb.meta["holdout_views"] = int(kb.meta.get("holdout_views", 0)) + delta["holdout_views"]
+    kb.meta.setdefault("runs", []).append({"run_id": delta["tag"], "rounds": delta["rounds"],
+                                           "library": len(kb.active_factors())})
+    kb.save()
+
+
+# =============================================================================
+# engine
+# =============================================================================
+
+
+def _default_state(cfg: RunConfig) -> dict:
+    return {
+        "bars": 0,
+        "last_ts": None,
+        "champions": [],
+        "risk": {"scale": 1.0},
+        "research": {"runs": 0, "last_bar": None, "every": cfg.realtime.research_every_bars, "submitted": None},
+        "paper": {"pending": {}, "last_weights": None, "last_orders": None},
+        "equity": {"value": 1.0, "peak": 1.0},
+        "decay_streak": {},
+        "events": [],
+        "latency_ms": {},
+    }
+
+
+class RealtimeEngine:
+    def __init__(self, cfg: RunConfig, history: MarketPanel, llm_client=None):
+        self.cfg = cfg
+        set_periods_per_year(cfg.backtest.bars_per_year)
+        _set_threads(cfg.realtime.live_threads)  # small per-bar work: threads only add overhead and contention
+        self.state_dir = Path(cfg.state_dir)
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self._lock = _Lock(self.state_dir / ".autopilot.lock")  # one trading process per book
+        self._lock.acquire()
+        try:
+            cfg.save(self.state_dir / "config.json")
+            self.kb = KnowledgeBase(self.state_dir)
+            path = self.state_dir / "realtime_state.json"
+            self.state = _default_state(cfg)
+            if path.exists():
+                import json
+
+                self.state.update(json.loads(path.read_text()))
+            self.hist = GrowingPanel(history, max_bars=cfg.realtime.max_history_bars,
+                                     max_abs_return=cfg.data.max_abs_return)
+            self.delay = cfg.backtest.delay
+            self.llm_client = llm_client
+            self.scorer: StreamingScorer | None = None
+            champ = self.champion()
+            if champ:
+                self._install(champ["spec"])
+            self._pool: ProcessPoolExecutor | None = None
+            self._future: Future | None = None
+            self.latency: deque = deque(maxlen=20_000)
+            self.housekeeping: deque = deque(maxlen=20_000)
+            self._track_fh = None
+            self._kb_dirty = False
+            self.bar_log: deque = deque(maxlen=200)
+        except Exception:
+            self._lock.release()
+            raise
+
+    # ---- champion ---------------------------------------------------------
+    def champion(self) -> dict | None:
+        ch = self.state["champions"]
+        return ch[-1] if ch and ch[-1].get("spec") else None
+
+    def version(self) -> int:
+        ch = self.state["champions"]
+        return ch[-1]["version"] if ch else 0
+
+    def _install(self, spec: dict | None) -> None:
+        if spec is None:
+            self.scorer = None
+            return
+        self.scorer = StreamingScorer(spec, self.hist)
+        self.scorer.warm(self.hist)
+
+    def _deploy(self, action: str, spec: dict | None, reason: str, **extra) -> None:
+        version = self.version() + 1
+        ts = str(self.hist.last_ts)
+        self.state["champions"].append({"version": version, "deployed_at": ts, "spec": spec, "reason": reason, **extra})
+        self.kb.portfolio_spec = spec
+        self._kb_dirty = True
+        self._event(action, version=version, reason=reason, **extra)
+        self._install(spec)
+
+    def _event(self, kind: str, **kw) -> None:
+        ev = {"bar": self.state["bars"], "ts": str(self.hist.last_ts), "kind": kind, **kw}
+        self.state["events"] = (self.state["events"] + [ev])[-500:]
+        log.info("%s %s", kind, kw)
+
+    # ---- bars -------------------------------------------------------------
+    def _align(self, bar) -> dict[str, np.ndarray]:
+        if isinstance(bar, dict):
+            return {k: np.asarray(v, dtype=np.float64) for k, v in bar.items()}
+        df = bar  # DataFrame with a ticker column
+        idx = df["ticker"].astype(str).map(self.hist.index)
+        known = idx.notna().to_numpy()
+        pos = idx[known].astype(int).to_numpy()
+        out = {}
+        for k in self.hist.fields:
+            if k == "returns" or k not in df.columns:
+                continue
+            a = np.full(len(self.hist.assets), np.nan)
+            a[pos] = df.loc[known, k].astype(float).to_numpy()
+            out[k] = a
+        return out
+
+    def on_bar(self, ts, bar) -> dict:
+        t0 = time.perf_counter()
+        ts = np.datetime64(ts)
+        info = {"ts": str(ts), "status": "ok"}
+        if self.hist.T and ts.astype(self.hist.dates.dtype) <= self.hist.last_ts:
+            info["status"] = "stale"
+            return info
+        values = self._align(bar)
+        close = values.get("close")
+        if close is None:
+            info["status"] = "rejected: no close"
+            return info
+        recent = np.isfinite(self.hist.fields["close"][max(0, self.hist.T - 20) : self.hist.T]).sum(axis=1)
+        if recent.size and np.isfinite(close).sum() < 0.5 * np.median(recent):
+            info["status"] = "rejected: incomplete bar"
+            self._event("incomplete_bar", names=int(np.isfinite(close).sum()), typical=float(np.median(recent)))
+            return info
+        self.hist.append(ts, values)
+        self.state["bars"] += 1
+        self.state["last_ts"] = str(ts)
+
+        realized = self._realize()
+        w = self._decide()
+        orders = self._orders(w)
+        decision_ms = 1000 * (time.perf_counter() - t0)
+        self.latency.append(decision_ms)
+
+        # housekeeping: after the orders are out, so it never delays a decision
+        t1 = time.perf_counter()
+        self._collect_research()  # a finished background run may hot-swap the portfolio for the next bar
+        bars = self.state["bars"]
+        if bars % max(1, self.cfg.realtime.monitor_every_bars) == 0:
+            self._monitor()
+        self._schedule_research()
+        if bars % max(1, self.cfg.realtime.checkpoint_every_bars) == 0:
+            self.checkpoint()
+        self.housekeeping.append(1000 * (time.perf_counter() - t1))
+        info.update({"decision_ms": round(decision_ms, 2), "orders": orders, "realized": realized,
+                     "version": self.version(), "research_running": self._future is not None})
+        self.bar_log.append(info)
+        return info
+
+    # ---- decision path ------------------------------------------------------
+    def _decide(self) -> np.ndarray:
+        n = len(self.hist.assets)
+        if self.scorer is None:
+            w = np.zeros(n)
+        else:
+            w, _ = self.scorer.score(self.hist)
+            w = w * float(self.state["risk"]["scale"])
+        self.state["paper"]["pending"][str(self.hist.last_ts)] = {
+            "w": w.tolist(), "version": self.version(), "scale": float(self.state["risk"]["scale"])}
+        return w
+
+    def _realize(self) -> int:
+        """Book this bar's return for the position decided ``1 + delay`` bars earlier."""
+        paper = self.state["paper"]
+        lag = 1 + self.delay
+        if self.hist.T <= lag:
+            return 0
+        key = str(self.hist.dates[self.hist.T - 1 - lag])
+        stale = [k for k in paper["pending"] if k < key]  # cannot be valued any more (gap in the stream)
+        for k in stale:
+            paper["pending"].pop(k)
+        entry = paper["pending"].pop(key, None)
+        if entry is None:
+            return 0
+        w = np.asarray(entry["w"])
+        prev = np.asarray(paper["last_weights"]) if paper["last_weights"] is not None else np.zeros_like(w)
+        if not w.any() and not prev.any():
+            return 0
+        r = self.hist.fields["returns"][self.hist.T - 1]
+        gross = float(np.nansum(w * np.where(np.isfinite(r), r, 0.0)))
+        turnover = float(np.abs(w - prev).sum())
+        cost = turnover * self.cfg.backtest.cost_bps / 1e4
+        net = gross - cost
+        self._write_track({"signal_date": key, "realized_date": str(self.hist.last_ts), "gross": gross, "cost": cost,
+                           "net": net, "turnover": turnover, "exposure": float(np.abs(w).sum()),
+                           "n_long": int((w > 0).sum()), "n_short": int((w < 0).sum()),
+                           "version": entry["version"], "scale": entry["scale"]})
+        paper["last_weights"] = entry["w"]
+        eq = self.state.setdefault("equity", {"value": 1.0, "peak": 1.0})
+        eq["value"] *= 1.0 + net
+        eq["peak"] = max(eq["peak"], eq["value"])
+        return 1
+
+    def _write_track(self, row: dict) -> None:
+        path = self.state_dir / "track_record.csv"
+        if self._track_fh is None:
+            new = not path.exists()
+            self._track_fh = open(path, "a", newline="", encoding="utf-8")
+            self._track_writer = csv.DictWriter(self._track_fh, fieldnames=TRACK_FIELDS)
+            if new:
+                self._track_writer.writeheader()
+        self._track_writer.writerow({k: (f"{v:.10f}" if isinstance(v, float) else v) for k, v in row.items()})
+        self._track_fh.flush()
+
+    def _orders(self, w: np.ndarray) -> dict | None:
+        paper = self.state["paper"]
+        last = np.asarray(paper["last_orders"]) if paper["last_orders"] is not None else None
+        turnover = float(np.abs(w - last).sum()) if last is not None else float(np.abs(w).sum())
+        if last is not None and turnover <= self.cfg.realtime.rebalance_threshold:
+            return None
+        if not w.any() and (last is None or not last.any()):
+            return None
+        out = self.state_dir / "outbox"
+        out.mkdir(exist_ok=True)
+        close = self.hist.fields["close"][self.hist.T - 1]
+        cap = self.cfg.autopilot.capital
+        nz = (w != 0) | ((last if last is not None else np.zeros_like(w)) != 0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            shares = np.where(np.isfinite(close) & (close > 0), np.round(cap * w / close), 0.0)
+        tmp = out / ".latest_targets.csv.tmp"
+        with open(tmp, "w", newline="", encoding="utf-8") as fh:
+            wr = csv.writer(fh)
+            wr.writerow(["ticker", "weight", "target_value", "target_shares", "last_close"])
+            for j in np.flatnonzero(nz):
+                wr.writerow([self.hist.assets[j], f"{w[j]:.8f}", f"{cap * w[j]:.2f}", int(shares[j]), f"{close[j]:.6g}"])
+        os.replace(tmp, out / "latest_targets.csv")
+        manifest = {"as_of": str(self.hist.last_ts), "portfolio_version": self.version(),
+                    "execute": f"after {self.delay} bar(s)" if self.delay else "now",
+                    "gross": float(np.abs(w).sum()), "net": float(w.sum()), "n_long": int((w > 0).sum()),
+                    "n_short": int((w < 0).sum()), "turnover_vs_last_orders": turnover,
+                    "risk_scale": float(self.state["risk"]["scale"])}
+        atomic_write_json(out / "latest_orders.json", manifest)
+        paper["last_orders"] = w.tolist()
+        return {k: manifest[k] for k in ("n_long", "n_short", "gross", "turnover_vs_last_orders")}
+
+    # ---- housekeeping -------------------------------------------------------
+    def _monitor(self) -> None:
+        ap = self.cfg.autopilot
+        lib = self.kb.active_factors()
+        champ = self.champion()
+        retired = []
+        if lib and champ:
+            fields = set(self.hist.fields)
+            need = max(lookback(canonical(parse(r.expr, fields))) for r in lib)
+            panel = self.hist.to_panel(last=ap.health_window + need + 2 * self.delay + 10)
+            spec, _, _, ev, bt = build_stack(champ["spec"], panel)
+            df = health_table(lib, panel, ev, bt, window=ap.health_window, broken_sharpe=ap.broken_sharpe)
+            streak = self.state["decay_streak"]
+            for row in df.to_dict("records"):
+                key, status = row["key"], row["status"]
+                streak[key] = streak.get(key, 0) + 1 if status == "decaying" else 0
+                reason = None
+                if status == "broken":
+                    reason = f"live broken: recent Sharpe {row['sharpe_recent']:.2f}"
+                elif streak[key] >= ap.decay_patience:
+                    reason = f"live decay: significantly below expectation for {streak[key]} checks"
+                if reason:
+                    self.kb.retire(key, reason)
+                    self._kb_dirty = True
+                    streak.pop(key, None)
+                    retired.append(row["expr"])
+                    self._event("retired", expr=row["expr"], reason=reason)
+            if retired:
+                action, spec, why, extra = prune_or_keep(champ, {r.expr for r in self.kb.active_factors()}, "retirement")
+                if action in ("pruned", "halted"):
+                    self._deploy(action, spec, why)
+                self._trigger("factor_retired")
+        eq = self.state.get("equity")
+        risk = self.state["risk"]
+        dd = eq["value"] / eq["peak"] - 1.0 if eq else 0.0
+        if eq and dd < -ap.max_drawdown and risk["scale"] >= 1.0:
+            risk["scale"] = ap.derisk_scale
+            self._event("derisk", drawdown=dd)
+            self._trigger("risk_breach")
+        elif risk["scale"] < 1.0 and dd > -ap.max_drawdown / 2:
+            risk["scale"] = 1.0
+            self._event("rerisk", drawdown=dd)
+
+    def _trigger(self, why: str) -> None:
+        self.state["research"].setdefault("pending_triggers", [])
+        if why not in self.state["research"]["pending_triggers"]:
+            self.state["research"]["pending_triggers"].append(why)
+
+    def _schedule_research(self) -> None:
+        if self._future is not None:
+            return
+        r, rt, ap = self.state["research"], self.cfg.realtime, self.cfg.autopilot
+        triggers = list(r.get("pending_triggers", []))
+        since = math.inf if r["last_bar"] is None else self.state["bars"] - r["last_bar"]
+        if self.champion() is None and r["runs"] == 0 and "bootstrap" not in triggers:
+            triggers.append("bootstrap")
+        elif len(self.kb.active_factors()) < ap.target_library and since >= max(1, r["every"] // 2):
+            triggers.append("library_thin")
+        if since >= r["every"]:
+            triggers.append("scheduled")
+        if not triggers:
+            return
+        rounds = ap.bootstrap_rounds if "bootstrap" in triggers else ap.research_rounds
+        window = rt.research_window_bars or ap.lookback_days
+        panel = self.hist.to_panel(last=window)
+        tag = f"rt_{self.state['bars']:07d}"
+        r["pending_triggers"] = []
+        r["submitted"] = {"bar": self.state["bars"], "triggers": triggers, "tag": tag, "rounds": rounds}
+        self.kb.save()  # the child reads the knowledge base from disk
+        args = (self.cfg.to_dict(), panel, str(self.state_dir), tag, self.champion(), rounds)
+        self._event("research_submitted", triggers=triggers, rounds=rounds, bars=panel.T)
+        if rt.async_research:
+            if self._pool is None:
+                import multiprocessing as mp
+
+                self._pool = ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn"))
+            self._future = self._pool.submit(research_job, *args)
+        else:
+            f: Future = Future()
+            try:
+                f.set_result(research_job(*args))
+            except Exception as exc:
+                f.set_exception(exc)
+            self._future = f
+
+    def _collect_research(self) -> None:
+        if self._future is None or not self._future.done():
+            return
+        fut, self._future = self._future, None
+        r, ap, rt = self.state["research"], self.cfg.autopilot, self.cfg.realtime
+        sub = r.get("submitted") or {}
+        r["last_bar"], r["runs"] = sub.get("bar", self.state["bars"]), r["runs"] + 1
+        try:
+            delta = fut.result()
+        except Exception as exc:  # research must never stop trading
+            log.exception("background research failed")
+            self._event("research_failed", error=f"{type(exc).__name__}: {exc}")
+            if self._pool is not None:  # a crashed worker breaks the pool: start a fresh one next time
+                self._pool.shutdown(wait=False, cancel_futures=True)
+                self._pool = None
+            return
+        merge_research(self.kb, delta)  # (saves the knowledge base)
+        urgent = {"bootstrap", "factor_retired", "risk_breach"}
+        if delta["accepted"] == 0 and not set(sub.get("triggers", [])) & urgent:
+            r["every"] = min(rt.max_research_every_bars, r["every"] * 2)
+        else:
+            r["every"] = rt.research_every_bars
+        active = {x.expr for x in self.kb.active_factors()}
+        action, spec, why, extra = decide_deployment(self.champion(), delta["challenger"], delta["champion_test"],
+                                                     active, ap)
+        self._event("research", triggers=sub.get("triggers"), accepted=delta["accepted"],
+                    hypotheses=delta["hypotheses"], seconds=delta["seconds"], decision=action,
+                    challenger_test_sharpe=(delta["challenger"] or {}).get("test", {}).get("sharpe"),
+                    champion_test_sharpe=(delta["champion_test"] or {}).get("sharpe"))
+        if action in ("promoted", "pruned", "halted"):
+            self._deploy(action, spec, why, **extra)
+
+    # ---- lifecycle ----------------------------------------------------------
+    def latency_stats(self) -> dict:
+        def pct(d, q):
+            return float(np.percentile(np.fromiter(d, float), q)) if d else float("nan")
+
+        return {"bars": len(self.latency), "p50": pct(self.latency, 50), "p95": pct(self.latency, 95),
+                "p99": pct(self.latency, 99), "max": max(self.latency) if self.latency else float("nan"),
+                "housekeeping_p50": pct(self.housekeeping, 50), "housekeeping_p99": pct(self.housekeeping, 99)}
+
+    def checkpoint(self) -> None:
+        self.state["latency_ms"] = self.latency_stats()
+        atomic_write_json(self.state_dir / "realtime_state.json", self.state)
+        if self._kb_dirty:
+            self.kb.save()
+            self._kb_dirty = False
+
+    def run(self, source: Iterable, max_bars: int | None = None, progress: Callable[[dict], None] | None = None,
+            wait_for_research: bool = False) -> list[dict]:
+        out = []
+        try:
+            for ts, bar in source:
+                info = self.on_bar(ts, bar)
+                out.append(info)
+                if progress:
+                    progress(info)
+                if max_bars and len(out) >= max_bars:
+                    break
+            if wait_for_research and self._future is not None:
+                from concurrent.futures import wait
+
+                wait([self._future])
+                self._collect_research()
+        finally:
+            self.close()
+        return out
+
+    def close(self) -> None:
+        try:
+            self._kb_dirty = True
+            self.checkpoint()
+            write_realtime_report(self)
+        finally:
+            if self._pool is not None:
+                self._pool.shutdown(wait=False, cancel_futures=True)
+                self._pool = None
+            if self._track_fh:
+                self._track_fh.close()
+                self._track_fh = None
+            self._lock.release()
+
+
+def write_realtime_report(eng: RealtimeEngine) -> Path:
+    st = eng.state
+    lat = eng.latency_stats()
+    rows = read_track_record(eng.state_dir)
+    live = live_stats(rows)
+    champ = eng.champion()
+    L = ["# AlphaSwarm real-time engine", "",
+         f"State `{eng.state_dir}` · bars processed {st['bars']} · last bar {st.get('last_ts')} · "
+         f"{len(eng.hist.assets)} assets", "",
+         "## Latency", "",
+         "Decision path = bar arrival to orders written (validation, history update, P&L booking, scoring, orders). "
+         "Housekeeping (monitoring, research scheduling, checkpoint) runs after the orders are out.", "",
+         "| Bars | Decision p50 | p95 | p99 | max | Housekeeping p50 | p99 |", "|---|---|---|---|---|---|---|",
+         f"| {lat['bars']} | {_f(lat['p50'])} ms | {_f(lat['p95'])} ms | {_f(lat['p99'])} ms | {_f(lat['max'])} ms | "
+         f"{_f(lat['housekeeping_p50'])} ms | {_f(lat['housekeeping_p99'])} ms |", "",
+         "## Live paper track record", ""]
+    if live.get("days"):
+        eq = np.cumprod(1 + np.nan_to_num([r["net"] for r in rows]))
+        L += [f"`{_spark(eq)}`", "", "| Bars | Net Sharpe | Total return | Max DD | Hit rate | Costs |",
+              "|---|---|---|---|---|---|",
+              f"| {live['days']} | {_f(live['sharpe'])} | {_f(live['total_return'], 1, True)} | "
+              f"{_f(live['max_drawdown'], 1, True)} | {_f(live['hit_rate'], 0, True)} | {_f(live['total_cost'], 2, True)} |"]
+    else:
+        L.append("No realised bars yet.")
+    L += ["", "## Portfolio in force", ""]
+    if champ:
+        L.append(f"Version **{champ['version']}** since {champ['deployed_at']} ({champ['reason']}).")
+        L += ["", "| Factor | Weight |", "|---|---|"]
+        L += [f"| `{f}` | {w:.3f} |" for f, w in zip(champ["spec"]["factors"], champ["spec"]["weights"])]
+    else:
+        L.append("None yet: flat until background research deploys a portfolio.")
+    ev = [e for e in st["events"] if e["kind"] in ("research", "research_failed", "promoted", "pruned", "halted",
+                                                   "retired", "derisk", "rerisk")]
+    if ev:
+        L += ["", "## Events", ""]
+        for e in ev[-40:]:
+            detail = {k: v for k, v in e.items() if k not in ("bar", "ts", "kind")}
+            L.append(f"- bar {e['bar']} ({e['ts']}): **{e['kind']}** {detail}")
+    path = eng.state_dir / "realtime_report.md"
+    path.write_text("\n".join(L), encoding="utf-8")
+    return path

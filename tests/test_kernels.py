@@ -135,3 +135,14 @@ def test_screening_on_training_rows_gives_identical_training_stats(tmp_path):
         for k in ("sharpe", "sharpe_gross", "ic", "turnover", "coverage", "n_days"):
             assert full[k] == pytest.approx(screened[k], rel=1e-12, abs=1e-12), (expr, k)
     sw.bus.close()
+
+
+def test_time_series_rank_is_robust_to_rounding_noise():
+    """Values tied in exact arithmetic must stay tied whatever the summation order."""
+    rng = np.random.default_rng(2)
+    base = np.repeat(rng.integers(-1, 2, size=(60, 1)).astype(float), 8, axis=1) / 7.0  # includes zeros
+    noisy = base * (1 + rng.choice([-1, 0, 1], size=base.shape) * 2e-16) + rng.choice([-1, 0, 1], size=base.shape) * 1e-17
+    ctx = EvalContext()
+    for be in ("numpy", "numba"):
+        with backend(be):
+            same(ops.ts_rank(ctx, base, 20), ops.ts_rank(ctx, noisy, 20), 1e-12)

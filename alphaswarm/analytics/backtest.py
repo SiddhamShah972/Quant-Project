@@ -14,7 +14,7 @@ import numpy as np
 
 from ..expr import kernels as _K
 from ..expr.ops import EvalContext, _uni, cs_rank, get_backend, grp_demean
-from .metrics import ANN, finite, max_drawdown, rowwise_corr, sharpe
+from .metrics import finite, max_drawdown, periods_per_year, rowwise_corr, sharpe
 
 __all__ = ["BacktestConfig", "SplitConfig", "Segments", "make_segments", "FactorRun", "Backtester", "smooth_weights"]
 
@@ -25,6 +25,7 @@ class BacktestConfig:
     cost_bps: float = 5.0  # one-way cost per unit of traded notional (commission + spread + impact)
     neutralize: str = "sector"  # "none" | "market" | "sector"
     min_assets: int = 20  # skip days with fewer tradable names
+    bars_per_year: float = 252  # annualisation: 252 for daily bars, 252*390 for 1-minute bars
 
 
 @dataclass
@@ -88,6 +89,7 @@ class FactorRun:
         ic = finite(self.ic[seg])
         to = finite(self.turnover[seg][np.isfinite(gross)])
         f = finite(net)
+        ANN = periods_per_year()
         ic_sd = ic.std(ddof=1) if ic.size > 2 else np.nan
         return {
             "sharpe": sharpe(net),

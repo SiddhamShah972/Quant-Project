@@ -7,7 +7,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-__all__ = ["MarketPanel", "UniverseConfig", "build_universe", "DataQualityError", "PRICE_FIELDS"]
+__all__ = ["MarketPanel", "UniverseConfig", "build_universe", "universe_mask", "normalise_timestamps",
+           "DataQualityError", "PRICE_FIELDS"]
 
 PRICE_FIELDS = ("open", "high", "low", "close", "vwap")
 _DEFAULT_UNITS = {
@@ -43,7 +44,7 @@ class MarketPanel:
     quality: dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.dates = np.asarray(self.dates).astype("datetime64[D]")
+        self.dates = normalise_timestamps(self.dates)
         self.assets = np.asarray(self.assets).astype(str)
         T, N = len(self.dates), len(self.assets)
         if "close" not in self.fields:
@@ -158,11 +159,22 @@ class MarketPanel:
 
     def date_index(self, date) -> int:
         """Index of the last row on or before ``date``."""
-        d = np.datetime64(date, "D")
+        d = np.datetime64(date).astype(self.dates.dtype)
         i = int(np.searchsorted(self.dates, d, side="right")) - 1
         if i < 0:
             raise IndexError(f"{date} is before the first date {self.dates[0]}")
         return i
+
+
+def normalise_timestamps(values) -> np.ndarray:
+    """Daily data -> ``datetime64[D]``; intraday bars keep second resolution."""
+    d = np.asarray(values)
+    if d.dtype.kind != "M":
+        d = np.array(d, dtype="datetime64[s]")
+    days = d.astype("datetime64[D]")
+    if d.size and (d.astype("datetime64[s]") != days.astype("datetime64[s]")).any():
+        return d.astype("datetime64[s]")
+    return days
 
 
 def _simple_returns(close: np.ndarray) -> np.ndarray:
@@ -189,23 +201,36 @@ class UniverseConfig:
 
 def build_universe(panel: MarketPanel, cfg: UniverseConfig) -> np.ndarray:
     """Point-in-time tradable mask: row ``t`` only uses data up to ``t``."""
-    close = panel.close
+    return universe_mask(panel.close, panel.fields.get("volume"), cfg)
+
+
+def universe_mask(close: np.ndarray, volume: np.ndarray | None, cfg: UniverseConfig,
+                  prior_counts: np.ndarray | None = None) -> np.ndarray:
+    """Tradable mask from raw arrays.
+
+    ``prior_counts`` (per asset) is the number of valid prices *before* the
+    first row, so a trailing window gives exactly the same answer as the full
+    history (used by the real-time engine).
+    """
+    T = close.shape[0]
     ok = np.isfinite(close) & (close >= cfg.min_price)
     hist = np.cumsum(np.isfinite(close), axis=0)
+    if prior_counts is not None:
+        hist = hist + prior_counts[None, :]
     ok &= hist >= cfg.min_history
-    if "volume" in panel.fields:
-        vol = panel.fields["volume"]
+    if volume is not None:
+        vol = volume
         ok &= np.isfinite(vol) & (vol > 0)
         dv = np.where(np.isfinite(vol * close), vol * close, 0.0)
         c = np.cumsum(dv, axis=0)
         adv = c.copy()
         w = cfg.adv_window
-        if w < panel.T:
+        if w < T:
             adv[w:] -= c[:-w]
-        adv /= np.minimum(np.arange(1, panel.T + 1), w)[:, None]
+        adv /= np.minimum(np.arange(1, T + 1), w)[:, None]
         if cfg.min_dollar_volume > 0:
             ok &= adv >= cfg.min_dollar_volume
-        if cfg.top_n and cfg.top_n < panel.N:
+        if cfg.top_n and cfg.top_n < close.shape[1]:
             score = np.where(ok, adv, -np.inf)
             rank = np.argsort(np.argsort(-score, axis=1, kind="stable"), axis=1, kind="stable")
             ok &= rank < cfg.top_n

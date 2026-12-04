@@ -51,6 +51,9 @@ __all__ = [
     "DeploymentAgent",
     "ExecutionAgent",
     "read_track_record",
+    "live_stats",
+    "decide_deployment",
+    "prune_or_keep",
 ]
 
 log = logging.getLogger("alphaswarm.pipeline")
@@ -172,6 +175,8 @@ def read_track_record(state_dir: Path) -> list[dict]:
     for r in rows:
         for k in ("gross", "cost", "net", "turnover", "exposure", "scale"):
             r[k] = float(r[k]) if r.get(k) not in (None, "") else float("nan")
+        for k in ("n_long", "n_short", "version"):
+            r[k] = int(float(r[k])) if r.get(k) not in (None, "") else 0
     return rows
 
 
@@ -216,7 +221,7 @@ class DataAgent(PipelineAgent):
             p.info["status"] = "stale"
             self.publish(PTopics.DATA_STALE, {"last_date": last, "previous": prev})
             return
-        new_days = int((panel.dates > np.datetime64(prev, "D")).sum()) if prev else panel.T
+        new_days = int((panel.dates > np.datetime64(prev).astype(panel.dates.dtype)).sum()) if prev else panel.T
         p.panel = panel
         p.state["last_data_date"] = last
         p.info.update({"status": "ok", "data_date": last, "new_days": new_days})
@@ -386,7 +391,8 @@ class ResearchDirector(PipelineAgent):
             compare = {}
             champ = p.champion()
             if champ:
-                first = int(np.searchsorted(p.panel.dates, np.datetime64(champ["deployed_at"], "D"), side="right"))
+                first = int(np.searchsorted(p.panel.dates, np.datetime64(champ["deployed_at"]).astype(p.panel.dates.dtype),
+                                            side="right"))
                 compare["champion"] = (PortfolioSpec.from_dict(champ["spec"]), first)
             holdout = swarm.evaluate_holdout(compare)
             out_dir = p.state_dir / "research" / f"cycle_{p.cycle:04d}"
@@ -413,8 +419,50 @@ class ResearchDirector(PipelineAgent):
 # =============================================================================
 
 
+def decide_deployment(champ: dict | None, challenger: dict | None, champion_test: dict | None,
+                      active_exprs: set[str], ap) -> tuple[str, dict | None, str, dict]:
+    """Champion/challenger rule shared by the autopilot and the real-time engine.
+
+    Returns ``(action, spec, reason, extra)`` with action one of ``promoted``,
+    ``kept``, ``pruned``, ``halted`` or ``none``.
+    """
+    chal_sr = (challenger or {}).get("test", {}).get("sharpe")
+    chal_ok = challenger is not None and chal_sr is not None and np.isfinite(chal_sr) and chal_sr >= ap.min_deploy_sharpe
+    champ_sr = (champion_test or {}).get("sharpe")
+    stale = [f for f in champ["spec"]["factors"] if f not in active_exprs] if champ else []
+    if chal_ok and (champ is None or stale):
+        why = "first portfolio" if champ is None else f"champion has retired factors {stale}"
+        return "promoted", challenger["spec"], why, {"test_sharpe": chal_sr}
+    if chal_ok and (champ_sr is None or not np.isfinite(champ_sr) or chal_sr >= champ_sr - ap.switch_tolerance):
+        same = champ is not None and sorted(champ["spec"]["factors"]) == sorted(challenger["spec"]["factors"])
+        why = (f"{'refit on newer data' if same else 'new factor set'}: challenger holdout Sharpe {chal_sr:.2f} vs "
+               f"champion {'n/a' if champ_sr is None else f'{champ_sr:.2f}'}")
+        return "promoted", challenger["spec"], why, {"test_sharpe": chal_sr}
+    why = ("challenger below deployment bar" if not chal_ok
+           else f"challenger {chal_sr:.2f} trails champion {champ_sr:.2f} by more than tolerance")
+    return prune_or_keep(champ, active_exprs, why)
+
+
+def prune_or_keep(champ: dict | None, active_exprs: set[str], why: str) -> tuple[str, dict | None, str, dict]:
+    if not champ:
+        return "none", None, why, {}
+    stale = [f for f in champ["spec"]["factors"] if f not in active_exprs]
+    if not stale:
+        return "kept", champ["spec"], why, {}
+    spec = dict(champ["spec"])
+    keep = [(f, w) for f, w in zip(spec["factors"], spec["weights"]) if f not in stale]
+    if not keep:
+        return "halted", None, "all factors retired: flat until research finds replacements", {}
+    tot = sum(w for _, w in keep) or 1.0
+    spec["factors"] = [f for f, _ in keep]
+    spec["weights"] = [w / tot for _, w in keep]
+    return "pruned", spec, f"removed retired factor(s): {stale}", {}
+
+
 class DeploymentAgent(PipelineAgent):
     name = "deployment"
+    _TOPIC = {"promoted": PTopics.PORTFOLIO_PROMOTED, "pruned": PTopics.PORTFOLIO_PRUNED,
+              "halted": PTopics.PORTFOLIO_HALTED}
 
     def __init__(self, bus, pctx):
         super().__init__(bus, pctx)
@@ -422,68 +470,34 @@ class DeploymentAgent(PipelineAgent):
         self.subscribe(PTopics.RESEARCH_SKIPPED, self.on_no_research)
         self.subscribe(PTopics.RESEARCH_FAILED, self.on_no_research)
 
-    def _stale(self, champ: dict | None) -> list[str]:
-        if not champ:
-            return []
-        active = {r.expr for r in self.p.kb.active_factors()}
-        return [f for f in champ["spec"]["factors"] if f not in active]
+    def _active(self) -> set[str]:
+        return {r.expr for r in self.p.kb.active_factors()}
 
-    def _deploy(self, spec: dict | None, reason: str, topic: str, **extra) -> None:
+    def _apply(self, action: str, spec: dict | None, reason: str, extra: dict) -> str:
         p = self.p
-        version = p.version() + 1
-        p.state["champions"].append({"version": version, "deployed_at": p.last_date, "spec": spec,
-                                     "reason": reason, **extra})
-        p.kb.portfolio_spec = spec
-        p.event(topic.split(".")[-1], version=version, reason=reason, **extra)
-        self.publish(topic, {"version": version, "reason": reason,
-                             "factors": spec["factors"] if spec else [], **extra})
-
-    def _prune_or_keep(self, champ: dict | None, why: str) -> str:
-        stale = self._stale(champ)
-        if not champ:
-            return "none"
-        if not stale:
-            self.publish(PTopics.PORTFOLIO_KEPT, {"version": champ["version"], "reason": why})
-            return "kept"
-        spec = dict(champ["spec"])
-        keep = [(f, w) for f, w in zip(spec["factors"], spec["weights"]) if f not in stale]
-        if not keep:
-            self._deploy(None, "all factors retired: flat until research finds replacements", PTopics.PORTFOLIO_HALTED)
-            return "halted"
-        tot = sum(w for _, w in keep) or 1.0
-        spec["factors"] = [f for f, _ in keep]
-        spec["weights"] = [w / tot for _, w in keep]
-        self._deploy(spec, f"removed retired factor(s): {stale}", PTopics.PORTFOLIO_PRUNED)
-        return "pruned"
+        if action in self._TOPIC:
+            version = p.version() + 1
+            p.state["champions"].append({"version": version, "deployed_at": p.last_date, "spec": spec,
+                                         "reason": reason, **extra})
+            p.kb.portfolio_spec = spec
+            p.event(action, version=version, reason=reason, **extra)
+            self.publish(self._TOPIC[action], {"version": version, "reason": reason,
+                                               "factors": spec["factors"] if spec else [], **extra})
+        elif action == "kept":
+            self.publish(PTopics.PORTFOLIO_KEPT, {"version": p.version(), "reason": reason})
+        return action
 
     def on_no_research(self, msg) -> None:
-        decision = self._prune_or_keep(self.p.champion(), "no research this cycle")
+        decision = self._apply(*prune_or_keep(self.p.champion(), self._active(), "no research this cycle"))
         self.p.info["deployment"] = decision
         self.publish(PTopics.DEPLOYMENT_READY, {"decision": decision, "version": self.p.version()})
 
     def on_research(self, msg) -> None:
-        p, ap = self.p, self.p.cfg.autopilot
-        chal = msg.payload.get("challenger")
-        champ = p.champion()
-        chal_sr = (chal or {}).get("test", {}).get("sharpe")
-        chal_ok = chal is not None and chal_sr is not None and np.isfinite(chal_sr) and chal_sr >= ap.min_deploy_sharpe
-        champ_sr = (msg.payload.get("champion_test") or {}).get("sharpe")
-        stale = self._stale(champ)
-        if chal_ok and (champ is None or stale):
-            self._deploy(chal["spec"], "first portfolio" if champ is None else f"champion has retired factors {stale}",
-                         PTopics.PORTFOLIO_PROMOTED, test_sharpe=chal_sr)
-            decision = "promoted"
-        elif chal_ok and (champ_sr is None or not np.isfinite(champ_sr) or chal_sr >= champ_sr - ap.switch_tolerance):
-            self._deploy(chal["spec"], f"challenger holdout Sharpe {chal_sr:.2f} vs champion "
-                                       f"{'n/a' if champ_sr is None else f'{champ_sr:.2f}'}",
-                         PTopics.PORTFOLIO_PROMOTED, test_sharpe=chal_sr)
-            decision = "promoted"
-        else:
-            why = ("challenger below deployment bar" if not chal_ok
-                   else f"challenger {chal_sr:.2f} trails champion {champ_sr:.2f} by more than tolerance")
-            decision = self._prune_or_keep(champ, why)
-        p.info["deployment"] = decision
-        self.publish(PTopics.DEPLOYMENT_READY, {"decision": decision, "version": p.version()})
+        decision = self._apply(*decide_deployment(self.p.champion(), msg.payload.get("challenger"),
+                                                  msg.payload.get("champion_test"), self._active(),
+                                                  self.p.cfg.autopilot))
+        self.p.info["deployment"] = decision
+        self.publish(PTopics.DEPLOYMENT_READY, {"decision": decision, "version": self.p.version()})
 
 
 # =============================================================================

@@ -15,6 +15,8 @@ import numpy as np
 
 __all__ = [
     "ANN",
+    "set_periods_per_year",
+    "periods_per_year",
     "finite",
     "sharpe",
     "ann_return",
@@ -30,8 +32,20 @@ __all__ = [
     "summarize_returns",
 ]
 
-ANN = 252
+ANN = 252  # default bars per year (daily data)
+_PERIODS = {"n": ANN}
 _N = NormalDist()
+
+
+def set_periods_per_year(n: float) -> None:
+    """Bars per year used to annualise (252 for daily bars, 252*390 for 1-minute bars)."""
+    if not n or n <= 0:
+        raise ValueError("periods per year must be positive")
+    _PERIODS["n"] = float(n)
+
+
+def periods_per_year() -> float:
+    return _PERIODS["n"]
 _EULER = 0.5772156649015329
 
 
@@ -40,7 +54,8 @@ def finite(x) -> np.ndarray:
     return x[np.isfinite(x)]
 
 
-def sharpe(x, ann: int = ANN, min_obs: int = 20) -> float:
+def sharpe(x, ann: float | None = None, min_obs: int = 20) -> float:
+    ann = ann or _PERIODS["n"]
     x = finite(x)
     if x.size < min_obs:
         return float("nan")
@@ -50,12 +65,14 @@ def sharpe(x, ann: int = ANN, min_obs: int = 20) -> float:
     return float(x.mean() / sd * math.sqrt(ann))
 
 
-def ann_return(x, ann: int = ANN) -> float:
+def ann_return(x, ann: float | None = None) -> float:
+    ann = ann or _PERIODS["n"]
     x = finite(x)
     return float(x.mean() * ann) if x.size else float("nan")
 
 
-def ann_vol(x, ann: int = ANN) -> float:
+def ann_vol(x, ann: float | None = None) -> float:
+    ann = ann or _PERIODS["n"]
     x = finite(x)
     return float(x.std(ddof=1) * math.sqrt(ann)) if x.size > 1 else float("nan")
 

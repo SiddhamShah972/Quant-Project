@@ -35,6 +35,7 @@ from .agents.operations import (
     live_stats,
     read_track_record,
 )
+from .analytics.metrics import set_periods_per_year
 from .bus import MessageBus
 from .config import RunConfig
 from .data.panel import MarketPanel
@@ -92,6 +93,7 @@ class _Lock:
 class Autopilot:
     def __init__(self, cfg: RunConfig, history: MarketPanel | None = None, llm_client=None, loader=None):
         self.cfg = cfg
+        set_periods_per_year(cfg.backtest.bars_per_year)
         self.state_dir = Path(cfg.state_dir)
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self._lock = _Lock(self.state_dir / ".autopilot.lock")

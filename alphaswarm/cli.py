@@ -225,6 +225,63 @@ def cmd_status(args) -> int:
     return 0
 
 
+def cmd_realtime(args) -> int:
+    from .orchestrator import load_panel
+    from .realtime import RealtimeEngine
+    from .streams import DirectoryStream, ReplayStream
+
+    cfg = _load_cfg(args)
+    rt = cfg.realtime
+    if args.sync_research:
+        rt.async_research = False
+    if args.speed is not None:
+        rt.replay_speed = args.speed
+    if args.inbox:
+        rt.inbox = args.inbox
+    panel = load_panel(cfg.data)
+    if args.replay:
+        start = args.replay_start or rt.replay_start_bars
+        if start >= panel.T:
+            raise ValueError(f"--replay-start {start} must be below the {panel.T} bars of history")
+        history, source = panel.slice(0, start), ReplayStream(panel, start, speed=rt.replay_speed)
+        mode = f"replay from bar {start} at {'max speed' if not rt.replay_speed else f'{rt.replay_speed:g} bars/s'}"
+    else:
+        if not rt.inbox:
+            raise ValueError("live mode needs --inbox DIR (or realtime.inbox): one CSV/Parquet file per bar")
+        history, source = panel, DirectoryStream(rt.inbox, poll_seconds=rt.poll_seconds)
+        mode = f"watching {rt.inbox}"
+    engine = RealtimeEngine(cfg, history=history)
+    print(f"real-time engine | {panel.N} assets | {mode} | state {cfg.state_dir}", flush=True)
+    seen = {"events": len(engine.state["events"])}
+
+    def progress(info):
+        evs = engine.state["events"][seen["events"]:]
+        seen["events"] = len(engine.state["events"])
+        for e in evs:
+            detail = ", ".join(f"{k}={v}" for k, v in e.items() if k in ("triggers", "accepted", "decision", "reason",
+                                                                          "expr", "error", "seconds"))
+            print(f"  [{e['ts']}] {e['kind']}: {detail}", flush=True)
+        if engine.state["bars"] % args.every == 0 and not args.quiet:
+            lat = engine.latency_stats()
+            print(f"bar {engine.state['bars']:>6} {info['ts']} | decision {info.get('decision_ms', 0):6.2f} ms "
+                  f"(p50 {lat['p50']:.2f}, p99 {lat['p99']:.2f}) | portfolio v{engine.version()} | "
+                  f"research {'running' if info.get('research_running') else 'idle'}", flush=True)
+
+    infos = engine.run(source, max_bars=args.max_bars, progress=progress, wait_for_research=args.replay)
+    lat = engine.latency_stats()
+    print(f"\n{len(infos)} bars | decision latency p50 {lat['p50']:.2f} ms, p99 {lat['p99']:.2f} ms | "
+          f"report: {Path(cfg.state_dir) / 'realtime_report.md'}")
+    return 0
+
+
+def cmd_bench(args) -> int:
+    from .bench import run_bench
+
+    print(f"benchmark: {args.assets} assets x {args.days} bars, {args.hypotheses} random hypotheses")
+    run_bench(args.assets, args.days, args.hypotheses)
+    return 0
+
+
 def cmd_init_config(args) -> int:
     print(_to_toml(RunConfig().to_dict()))
     return 0
@@ -323,6 +380,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--llm", action="store_true", help="enable the Claude research agent")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(fn=cmd_autopilot)
+
+    p = sub.add_parser("realtime", help="event-driven: trade every bar in ms, research in the background")
+    data_args(p)
+    p.add_argument("--state", help="state directory")
+    p.add_argument("--inbox", help="live mode: directory receiving one bar file per update")
+    p.add_argument("--replay", action="store_true", help="replay history as a live stream")
+    p.add_argument("--replay-start", type=int, help="bars of history before the stream starts")
+    p.add_argument("--speed", type=float, help="replay pace in bars per second (0 = max)")
+    p.add_argument("--max-bars", type=int, help="stop after this many bars")
+    p.add_argument("--sync-research", action="store_true", help="run research inline (deterministic)")
+    p.add_argument("--every", type=int, default=25, help="print a status line every N bars")
+    p.add_argument("--llm", action="store_true")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(fn=cmd_realtime)
+
+    p = sub.add_parser("bench", help="measure speed on this machine and recommend a compute backend")
+    p.add_argument("--assets", type=int, default=300)
+    p.add_argument("--days", type=int, default=2000)
+    p.add_argument("--hypotheses", type=int, default=30)
+    p.set_defaults(fn=cmd_bench)
 
     p = sub.add_parser("status", help="summary of an autopilot state directory")
     p.add_argument("--state", required=True)

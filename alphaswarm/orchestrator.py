@@ -25,7 +25,7 @@ from .agents.meta import MetaAgent
 from .agents.portfolio import PortfolioAgent
 from .agents.researcher import ResearchAgent
 from .analytics.backtest import Backtester, make_segments
-from .analytics.metrics import rowwise_corr
+from .analytics.metrics import rowwise_corr, set_periods_per_year
 from .analytics.portfolio import PortfolioSpec, factor_signal, portfolio_run
 from .bus import MessageBus, Topics
 from .config import DataConfig, RunConfig
@@ -78,6 +78,7 @@ class Swarm:
         autopilot's deployment agent decides whether the new one replaces it."""
         self.cfg = cfg
         self.deploy = deploy
+        set_periods_per_year(cfg.backtest.bars_per_year)
         self.full_panel = panel if panel is not None else load_panel(cfg.data)
         self.state_dir = Path(cfg.state_dir)
         self.kb = kb if kb is not None else KnowledgeBase(self.state_dir)

@@ -64,7 +64,8 @@ def from_long_frame(df, sector_map: dict | None = None, max_abs_return: float = 
         df["date"] = df["date"].dt.tz_localize(None)
     bad_dates = int(df["date"].isna().sum())
     df = df.dropna(subset=["date"])
-    df["date"] = df["date"].dt.normalize()
+    if (df["date"] == df["date"].dt.normalize()).all():  # daily data; intraday bars keep their time
+        df["date"] = df["date"].dt.normalize()
     df["ticker"] = df["ticker"].astype(str).str.strip()
 
     dupes = int(df.duplicated(["date", "ticker"], keep="last").sum())
@@ -104,7 +105,9 @@ def from_long_frame(df, sector_map: dict | None = None, max_abs_return: float = 
             log.info("ignoring non-numeric column %r", c)
 
     df = df.sort_values(["date", "ticker"])
-    dates = np.array(sorted(df["date"].unique()), dtype="datetime64[D]")
+    from .panel import normalise_timestamps
+
+    dates = normalise_timestamps(np.array(sorted(df["date"].unique()), dtype="datetime64[s]"))
     assets = np.array(sorted(df["ticker"].unique()))
     fields = {}
     for c in numeric:
