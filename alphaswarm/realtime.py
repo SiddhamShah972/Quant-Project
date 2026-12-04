@@ -33,6 +33,7 @@ from typing import Callable, Iterable
 
 import numpy as np
 
+from .alerts import Alerter
 from .agents.operations import TRACK_FIELDS, decide_deployment, live_stats, prune_or_keep, read_track_record
 from .analytics.backtest import BacktestConfig, borrow_cost
 from .analytics.metrics import set_periods_per_year
@@ -438,6 +439,8 @@ class RealtimeEngine:
         self.state_dir.mkdir(parents=True, exist_ok=True)
         self._lock = _Lock(self.state_dir / ".autopilot.lock")  # one trading process per book
         self._lock.acquire()
+        self.alerts = Alerter(cfg.alerts, self.state_dir, "realtime")
+        self._started = False
         try:
             cfg.save(self.state_dir / "config.json")
             self.kb = KnowledgeBase(self.state_dir)
@@ -503,6 +506,7 @@ class RealtimeEngine:
         ev = {"bar": self.state["bars"], "ts": str(self.hist.last_ts), "kind": kind, **kw}
         self.state["events"] = (self.state["events"] + [ev])[-500:]
         log.info("%s %s", kind, kw)
+        self.alerts.notify(kind, ev)
 
     # ---- bars -------------------------------------------------------------
     def _align(self, bar) -> dict[str, np.ndarray]:
@@ -824,6 +828,8 @@ class RealtimeEngine:
     def run(self, source: Iterable, max_bars: int | None = None, progress: Callable[[dict], None] | None = None,
             wait_for_research: bool = False) -> list[dict]:
         out = []
+        self._started = True
+        self._event("engine_started", bars=self.state["bars"], portfolio_version=self.version())
         try:
             for ts, bar in source:
                 info = self.on_bar(ts, bar)
@@ -837,16 +843,22 @@ class RealtimeEngine:
 
                 wait([self._future])
                 self._collect_research()
+        except Exception as exc:
+            self._event("engine_error", error=f"{type(exc).__name__}: {exc}")
+            raise
         finally:
             self.close()
         return out
 
     def close(self) -> None:
         try:
+            if self._started:
+                self._event("engine_stopped", bars=self.state["bars"])
             self._kb_dirty = True
             self.checkpoint()
             write_realtime_report(self)
         finally:
+            self.alerts.close()
             if self._pool is not None:
                 self._pool.shutdown(wait=False, cancel_futures=True)
                 self._pool = None

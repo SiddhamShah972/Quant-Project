@@ -106,6 +106,20 @@ class LimitsConfig:
 
 
 @dataclass
+class AlertsConfig:
+    """Notifications for unattended operation (see alphaswarm/alerts.py)."""
+
+    webhook_url: str = ""  # prefer webhook_url_env: the URL is a secret
+    webhook_url_env: str = "ALPHASWARM_WEBHOOK_URL"  # environment variable holding the webhook URL
+    events: tuple = ("kill_switch", "kill_switch_released", "halted", "promoted", "pruned", "retired", "derisk",
+                     "rerisk", "research_failed", "execution_error", "agent_error", "engine_error",
+                     "engine_started", "engine_stopped", "limits_binding")
+    min_interval_seconds: float = 300.0  # per event kind: at most one alert in this many seconds
+    timeout_seconds: float = 5.0
+    retries: int = 2
+
+
+@dataclass
 class LLMConfig:
     enabled: bool = False
     model: str = "claude-opus-5-5"
@@ -189,6 +203,7 @@ class RunConfig:
     portfolio: PortfolioConfig = field(default_factory=PortfolioConfig)
     risk: RiskConfig = field(default_factory=RiskConfig)
     limits: LimitsConfig = field(default_factory=LimitsConfig)
+    alerts: AlertsConfig = field(default_factory=AlertsConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
     realtime: RealtimeConfig = field(default_factory=RealtimeConfig)

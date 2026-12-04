@@ -23,6 +23,7 @@ from typing import Callable
 
 import numpy as np
 
+from .alerts import Alerter
 from .agents.operations import (
     DataAgent,
     DeploymentAgent,
@@ -106,7 +107,8 @@ class Autopilot:
             self.feed.load_state(self.state.get("feed", {}))
             self.bus = MessageBus(self.state_dir / "pipeline.jsonl")
             self.p = PipelineContext(cfg=cfg, kb=self.kb, feed=self.feed, state=self.state,
-                                     state_dir=self.state_dir, llm_client=llm_client)
+                                     state_dir=self.state_dir, llm_client=llm_client,
+                                     alerts=Alerter(cfg.alerts, self.state_dir, "autopilot"))
             self.agents = [cls(self.bus, self.p) for cls in
                            (DataAgent, MonitorAgent, ResearchDirector, DeploymentAgent, ExecutionAgent)]
             self.cycle_log: list[dict] = []
@@ -144,6 +146,10 @@ class Autopilot:
         info["seconds"] = round(time.perf_counter() - t0, 2)
         info["errors"] = len(self.bus.errors) - errors_before
         info["version"] = p.version()
+        if info["errors"]:  # an agent failed (the bus isolated it): someone should look
+            err = self.bus.errors[-1]
+            p.event("agent_error", count=info["errors"], handler=err["handler"], topic=err["topic"],
+                    error=err["error"])
         self.bus.publish(PTopics.CYCLE_COMPLETED, "autopilot", info)
         if info["status"] != "exhausted":
             self.feed.advance()
@@ -162,6 +168,9 @@ class Autopilot:
         if n == 0 and not ap.replay and ap.interval_minutes <= 0:
             n = 1  # live, no schedule: run once (cron mode)
         done = []
+        service = n == 0  # runs until stopped: worth announcing starts and stops
+        if service:
+            self.p.event("engine_started", cycle=self.state["cycle"])
         try:
             while n == 0 or len(done) < n:
                 if self.feed.exhausted:
@@ -174,12 +183,21 @@ class Autopilot:
                     break
                 if ap.interval_minutes > 0 and not ap.replay and (n == 0 or len(done) < n):
                     time.sleep(ap.interval_minutes * 60)
+        except Exception as exc:
+            self.p.event("engine_error", error=f"{type(exc).__name__}: {exc}")
+            self._save()
+            raise
         finally:
+            if service:
+                self.p.event("engine_stopped", cycle=self.state["cycle"])
+                atomic_write_json(self._state_path, self.state)
             self.close()
         return done
 
     def close(self) -> None:
         self.bus.close()
+        if self.p.alerts is not None:
+            self.p.alerts.close()
         self._lock.release()
 
     def __enter__(self):

@@ -6,6 +6,7 @@
 #   alphaswarm-args      arguments after the mode, e.g. "--config /data/config/config.toml --inbox /data/inbox"
 #   alphaswarm-bucket    optional gs://bucket for config, inbox, outbox and state backups
 #   alphaswarm-schedule  autopilot only: systemd OnCalendar expression
+#   alphaswarm-webhook-secret  optional Secret Manager secret holding the alerts webhook URL
 # ALPHASWARM_DRY_RUN=1 writes the unit files to $ALPHASWARM_UNIT_DIR and touches nothing else (for tests).
 set -euo pipefail
 
@@ -21,6 +22,8 @@ MODE="$(md alphaswarm-mode)"
 ARGS="$(md alphaswarm-args)"
 BUCKET="$(md alphaswarm-bucket)"
 SCHEDULE="$(md alphaswarm-schedule)"
+WEBHOOK_SECRET="$(md alphaswarm-webhook-secret)"
+ENVFILE=/etc/alphaswarm.env
 DATA=/mnt/disks/alphaswarm
 DEV=/dev/disk/by-id/google-alphaswarm-data
 UNITS="${ALPHASWARM_UNIT_DIR:-/etc/systemd/system}"
@@ -47,9 +50,20 @@ if [[ "$DRY" != 1 ]]; then
   systemctl enable --now docker
   gcloud auth configure-docker "${IMAGE%%/*}" --quiet
   docker pull "$IMAGE"
+
+  # alerts webhook URL: read from Secret Manager at boot into a root-only file, never kept in
+  # instance metadata (which every project viewer can read)
+  install -m 600 /dev/null "$ENVFILE"
+  if [[ -n "$WEBHOOK_SECRET" ]]; then
+    if url="$(gcloud secrets versions access latest --secret="$WEBHOOK_SECRET" 2>/dev/null)"; then
+      printf 'ALPHASWARM_WEBHOOK_URL=%s\n' "$url" > "$ENVFILE"
+    else
+      echo "alphaswarm: cannot read secret $WEBHOOK_SECRET; alerts go to alerts.jsonl only" >&2
+    fi
+  fi
 fi
 
-RUN="/usr/bin/docker run --rm --name alphaswarm-$MODE -v $DATA:/data --log-driver=gcplogs $IMAGE $MODE $ARGS"
+RUN="/usr/bin/docker run --rm --name alphaswarm-$MODE --env-file $ENVFILE -v $DATA:/data --log-driver=gcplogs $IMAGE $MODE $ARGS"
 
 if [[ "$MODE" == realtime ]]; then
   cat > "$UNITS/alphaswarm.service" <<UNIT

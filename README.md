@@ -114,6 +114,17 @@ alphaswarm resume --state runs/realtime
   A binding limit moves the book part of the way to the target, never past it, and the book gets there over the next rebalances. Each order manifest records which limits bound.
 * **The paper book holds what was sent.** The track record therefore includes the cost of the limits, and of trades skipped by `realtime.rebalance_threshold`.
 
+## Alerts
+
+An unattended system has to tell someone when something important happens. Put the webhook URL of a Slack, Microsoft Teams, Mattermost or Discord channel (or any endpoint that accepts JSON) in an environment variable, then check it:
+
+```bash
+export ALPHASWARM_WEBHOOK_URL=https://hooks.slack.com/services/...
+alphaswarm alert-test
+```
+
+Both engines then post an alert for kill-switch changes, a halted book, deployments, factor retirements, de-risking and re-risking, binding limits, research, execution and agent failures, crashes, starts and stops (`alerts.events`). Each post has a readable `text` line plus the structured event. Posts go through a background queue with timeouts and retries, so a slow or failing webhook never delays an order. Repeats of one kind are limited to one per `alerts.min_interval_seconds`, and the next alert says how many were held back. Every alert is also appended to `alerts.jsonl` in the state directory, with or without a webhook. The URL is a secret: keep it in the environment (or Secret Manager on Google Cloud), not in the config file. It is never logged, and plain `http` is refused except for localhost.
+
 ## Speed and compute
 
 | Universe | NumPy | Compiled kernels (numba, 4 cores) | Speed-up |
@@ -182,6 +193,7 @@ All agents communicate only through publish/subscribe message buses. Every messa
 | Exclusive lock per state directory; atomic state writes; resume from the last completed cycle | Two processes trading one book, corrupted state, lost work |
 | Kill switch (`alphaswarm halt`) and hard pre-trade limits on every order batch; the paper book records what was sent | A runaway model, fat-finger orders, trading more than the market can absorb |
 | A book that goes flat (kill switch, or every factor retired) always sends closing orders to the outbox | The OMS holding positions the system believes are closed |
+| Alerts to a webhook (Slack, Teams, ...) on halts, retirements, de-risking, deployments, failures, starts and stops; delivered off the decision path, rate limited | Nobody noticing that an unattended system did something important, or stopped |
 | Strict config validation, deterministic runs per seed, holdout-view counter | Silent misconfiguration, irreproducibility, quiet peeking |
 
 ---
@@ -190,7 +202,7 @@ All agents communicate only through publish/subscribe message buses. Every messa
 
 ```bash
 pip install -e ".[dev]"          # numpy, pandas, numba; extras: [fast] [llm] [yahoo] [parquet]
-pytest                           # 126 tests
+pytest                           # 132 tests
 alphaswarm bench                 # measure this machine: CPU backends, GPU if present, live latency
 alphaswarm dashboard --state runs/realtime   # live browser dashboard at http://127.0.0.1:8765
 alphaswarm halt --state runs/realtime        # kill switch (see Pre-trade controls); alphaswarm resume to undo
@@ -234,6 +246,7 @@ alphaswarm init-config > my_config.toml
 | `library.json`, `ledger.jsonl`, `agent_state.json`, `autopilot_state.json` | Knowledge base and loop state (resumable) |
 | `pipeline.jsonl`, `messages.jsonl` | Audit trails of every agent message |
 | `KILL` | Present only while the kill switch is on (`alphaswarm halt` / `resume`) |
+| `alerts.jsonl` | Every alert raised, whether or not a webhook is configured |
 
 `alphaswarm dashboard --state DIR` reads these files and shows them in a browser, refreshing every 2 seconds. It is read-only and serves only its own page and a JSON endpoint; it binds to localhost by default, because it has no authentication. `--snapshot out.html` writes a self-contained copy to share instead.
 
@@ -341,6 +354,7 @@ Its proposals pass through exactly the same evaluation and critic gates as every
 | `risk.model_window / model_factors / model_refresh` | 252 / 5 / 21 | Statistical risk model |
 | `critic.max_style_r2` | 1.0 (off) | Reject factors whose returns known styles explain this well |
 | `limits.max_weight / max_gross / max_participation / max_turnover` | all 0 (off) | Hard pre-trade limits on every order batch |
+| `alerts.webhook_url_env / events / min_interval_seconds` | `ALPHASWARM_WEBHOOK_URL` / important kinds / 300 | Where alerts go, which events alert, rate limit |
 
 ---
 
@@ -364,6 +378,7 @@ alphaswarm/
   data/                panel, cleaning, point-in-time universe, loaders, synthetic market
   dashboard.py         live browser dashboard for a state directory
   pretrade.py          kill switch and hard pre-trade limits
+  alerts.py            webhook alerts and the alert log
   live.py, report.py, cli.py
 docs/how_it_works.html animated visual explainer (open in a browser)
 deploy/gcp/            Cloud Build config, VM start-up script, deploy and GPU-benchmark scripts

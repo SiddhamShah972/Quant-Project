@@ -59,6 +59,15 @@ gcloud compute instances stop alphaswarm-realtime      # graceful; you keep payi
 gcloud compute instances delete alphaswarm-realtime    # the data disk survives (auto-delete=no)
 ```
 
+**Alerts.** Store the webhook URL of your Slack or Teams channel in Secret Manager and name the secret
+when you deploy. The VM gets read access to that one secret, reads it at boot into a root-only file and
+passes it to the container. It never goes into instance metadata, which every project viewer can read.
+
+```bash
+printf '%s' "https://hooks.slack.com/services/..." | gcloud secrets create alphaswarm-webhook --data-file=-
+PROJECT=my-project BUCKET=gs://my-alphaswarm WEBHOOK_SECRET=alphaswarm-webhook ./deploy/gcp/deploy.sh realtime
+```
+
 `IMAGE` is the image the deploy script printed (it also prints these commands with the image filled
 in). The kill switch is a file, so it survives restarts until you resume.
 

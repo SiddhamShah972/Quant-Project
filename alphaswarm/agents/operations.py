@@ -110,6 +110,7 @@ class PipelineContext:
     panel: MarketPanel | None = None
     cycle: int = 0
     info: dict = field(default_factory=dict)  # per-cycle scratchpad for the summary
+    alerts: Any = None  # Alerter: notifies a person of important events
 
     # ---- champion helpers -------------------------------------------------
     def champion(self) -> dict | None:
@@ -141,6 +142,8 @@ class PipelineContext:
     def event(self, kind: str, **kw) -> None:
         ev = {"cycle": self.cycle, "date": self.last_date if self.panel is not None else None, "kind": kind, **kw}
         self.state["events"] = (self.state["events"] + [ev])[-500:]
+        if self.alerts is not None:
+            self.alerts.notify(kind, ev)
 
 
 class PipelineAgent:

@@ -243,6 +243,30 @@ def cmd_status(args) -> int:
     return 0
 
 
+def cmd_alert_test(args) -> int:
+    from .alerts import Alerter, resolve_webhook
+
+    cfg = _load_cfg(args)
+    try:
+        url = resolve_webhook(cfg.alerts)
+    except ValueError as exc:
+        print(f"error: {exc}")
+        return 2
+    if not url:
+        print(f"no webhook configured: set alerts.webhook_url_env (now {cfg.alerts.webhook_url_env!r}) or "
+              "alerts.webhook_url; alerts are still logged to alerts.jsonl in the state directory")
+        return 1
+    Path(cfg.state_dir).mkdir(parents=True, exist_ok=True)
+    al = Alerter(cfg.alerts, cfg.state_dir, "alert-test")
+    al.notify("test", {"message": "AlphaSwarm can reach this channel"}, force=True)
+    al.close(timeout=cfg.alerts.timeout_seconds * (cfg.alerts.retries + 1) + 15)
+    if al.sent:
+        print("test alert delivered")
+        return 0
+    print("test alert NOT delivered (see the log above); check the URL and the network")
+    return 1
+
+
 def cmd_halt(args) -> int:
     from .pretrade import halt
 
@@ -451,6 +475,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--llm", action="store_true")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(fn=cmd_realtime)
+
+    p = sub.add_parser("alert-test", help="send a test alert to the configured webhook")
+    p.add_argument("--config")
+    p.add_argument("--state")
+    p.set_defaults(fn=cmd_alert_test)
 
     p = sub.add_parser("halt", help="kill switch: stop trading a book on its next bar or cycle")
     p.add_argument("--state", required=True)
