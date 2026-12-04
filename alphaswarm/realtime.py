@@ -512,8 +512,10 @@ class RealtimeEngine:
     def _align(self, bar) -> dict[str, np.ndarray]:
         if isinstance(bar, dict):
             return {k: np.asarray(v, dtype=np.float64) for k, v in bar.items()}
+        import pandas as pd
+
         df = bar  # DataFrame with a ticker column
-        idx = df["ticker"].astype(str).map(self.hist.index)
+        idx = df["ticker"].astype(str).str.strip().map(self.hist.index)
         known = idx.notna().to_numpy()
         pos = idx[known].astype(int).to_numpy()
         out = {}
@@ -521,7 +523,8 @@ class RealtimeEngine:
             if k == "returns" or k not in df.columns:
                 continue
             a = np.full(len(self.hist.assets), np.nan)
-            a[pos] = df.loc[known, k].astype(float).to_numpy()
+            # untrusted input: text in a numeric column becomes missing, never an exception
+            a[pos] = pd.to_numeric(df.loc[known, k], errors="coerce").to_numpy(dtype=np.float64)
             out[k] = a
         return out
 

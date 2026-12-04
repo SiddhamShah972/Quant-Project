@@ -178,6 +178,7 @@ class RealtimeConfig:
     inbox: str = ""  # directory watched for new bar files (live mode)
     poll_seconds: float = 0.2
     stale_after_seconds: float = 0.0  # inbox mode: alert if no bar arrives for this long (0 = off)
+    max_bar_file_mb: float = 64.0  # inbox mode: larger files are rejected unread
     checkpoint_every_bars: int = 1
     live_threads: int = 1  # compute threads for the live decision path (research gets the remaining cores)
 

@@ -17,6 +17,7 @@ cannot detect it inside vendor data.
 from __future__ import annotations
 
 import logging
+import re
 from pathlib import Path
 
 import numpy as np
@@ -25,7 +26,43 @@ from .panel import DataQualityError, MarketPanel
 
 log = logging.getLogger(__name__)
 
-__all__ = ["from_long_frame", "load_table", "load_yfinance"]
+__all__ = ["from_long_frame", "load_table", "load_yfinance", "safe_ticker", "read_parquet"]
+
+# Tickers end up in order files that people open in spreadsheets and that an OMS parses: no control characters,
+# no CSV separators or quotes, and no leading = + - @ (spreadsheet formula injection). Covers exchange
+# symbols (BRK.B, BF-B, 005930.KS, ^GSPC, EURUSD=X) and Bloomberg-style names (IBM US Equity).
+_SAFE_TICKER = re.compile(r"^[A-Za-z0-9^_][A-Za-z0-9 ._\-^/:=&#*$]{0,39}$")
+_CONTROL = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def safe_ticker(name) -> bool:
+    return isinstance(name, str) and bool(_SAFE_TICKER.match(name)) and not name.endswith(" ")
+
+
+def _field_name(col: str) -> str:
+    """A data column as a factor-language field: a plain identifier (it is also shown to the LLM agent)."""
+    name = re.sub(r"[^a-z0-9_]+", "_", col.lower()).strip("_")
+    if not name or name[0].isdigit():
+        name = "f_" + name
+    return name[:40]
+
+
+def read_parquet(path):
+    """``pandas.read_parquet`` that refuses PyArrow versions open to CVE-2023-47248 (code execution on read)."""
+    import pandas as pd
+
+    try:
+        import pyarrow
+    except ImportError:
+        pyarrow = None
+    if pyarrow is not None:
+        parts = []
+        for x in pyarrow.__version__.split(".")[:3]:
+            parts.append(int(re.match(r"\d*", x).group() or 0))
+        if tuple(parts) < (14, 0, 1):
+            raise RuntimeError(f"pyarrow {pyarrow.__version__} can execute code from a crafted Parquet file "
+                               "(CVE-2023-47248): upgrade to pyarrow>=14.0.1")
+    return pd.read_parquet(path)
 
 _ALIASES = {
     "ticker": ("ticker", "symbol", "asset", "permno", "secid", "id", "instrument"),
@@ -67,6 +104,16 @@ def from_long_frame(df, sector_map: dict | None = None, max_abs_return: float = 
     if (df["date"] == df["date"].dt.normalize()).all():  # daily data; intraday bars keep their time
         df["date"] = df["date"].dt.normalize()
     df["ticker"] = df["ticker"].astype(str).str.strip()
+    unsafe = ~df["ticker"].map(safe_ticker)
+    n_unsafe = 0
+    if unsafe.any():
+        names = sorted(df.loc[unsafe, "ticker"].unique())
+        n_unsafe = len(names)
+        log.warning("dropping %d ticker(s) with unsafe names (control characters, separators, quotes or a leading "
+                    "= + - @), e.g. %s", n_unsafe, [repr(n) for n in names[:3]])  # repr: never echo raw control codes
+        df = df[~unsafe]
+    if df.empty:
+        raise DataQualityError("no rows left after dropping unsafe ticker names")
 
     dupes = int(df.duplicated(["date", "ticker"], keep="last").sum())
     if dupes:
@@ -93,14 +140,20 @@ def from_long_frame(df, sector_map: dict | None = None, max_abs_return: float = 
         df = df.drop(columns=["sector"])
     if sector_map:
         sectors = {**(sectors or {}), **{str(k): str(v) for k, v in sector_map.items()}}
+    if sectors:
+        sectors = {k: _CONTROL.sub("", v).strip()[:64] for k, v in sectors.items()}
 
     value_cols = [c for c in df.columns if c not in ("date", "ticker")]
     numeric = []
     for c in value_cols:
         col = pd.to_numeric(df[c], errors="coerce")
         if col.notna().mean() > 0.5:
-            df[c] = col.astype(float)
-            numeric.append(c)
+            name = _field_name(c)
+            if name in numeric or (name != c and name in df.columns):
+                log.warning("ignoring column %r: its field name %r is taken", c, name)
+                continue
+            df[name] = col.astype(float)
+            numeric.append(name)
         else:
             log.info("ignoring non-numeric column %r", c)
 
@@ -122,6 +175,7 @@ def from_long_frame(df, sector_map: dict | None = None, max_abs_return: float = 
     panel = MarketPanel(dates=dates, assets=assets, fields=fields, groups=groups, group_names=group_names)
     panel.quality["unparseable_dates_dropped"] = bad_dates
     panel.quality["duplicate_rows_dropped"] = dupes
+    panel.quality["unsafe_tickers_dropped"] = n_unsafe
     return panel.clean(max_abs_return=max_abs_return)
 
 
@@ -134,7 +188,7 @@ def load_table(path: str | Path, sector_map_path: str | Path | None = None, **kw
         raise FileNotFoundError(path)
     suffixes = "".join(path.suffixes).lower()
     if ".parquet" in suffixes or ".pq" in suffixes:
-        df = pd.read_parquet(path)
+        df = read_parquet(path)
     else:
         df = pd.read_csv(path)
     sector_map = None

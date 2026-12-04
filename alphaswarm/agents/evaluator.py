@@ -19,6 +19,8 @@ import numpy as np
 from ..analytics.backtest import FactorRun
 from ..bus import Topics
 from ..expr.nodes import Node, ParseError, canonical, hypothesis_key, infer_unit, is_degenerate, parse, strip_neg
+
+MAX_EXTERNAL_SIZE = 64  # nodes; the genetic search itself stays far below (grammar max_size)
 from .base import Agent
 
 __all__ = ["EvaluatorAgent"]
@@ -107,6 +109,9 @@ class EvaluatorAgent(Agent):
             node = canonical(parse(str(cand["expr"]), self.fields))
         except (ParseError, KeyError) as exc:
             return {"base": base, "status": "invalid", "error": str(exc)}
+        if node.size() > MAX_EXTERNAL_SIZE:  # proposals from outside the grammar (LLM, CLI) are bounded too
+            return {"base": base, "status": "invalid",
+                    "error": f"too complex: {node.size()} nodes (limit {MAX_EXTERNAL_SIZE})"}
         if infer_unit(node, ctx.panel.field_units) is None:
             return {"base": base, "status": "invalid",
                     "error": "unit mismatch (e.g. adding a price to a volume, or price*price)"}

@@ -45,6 +45,10 @@ class ReplayStream:
             yield self.panel.dates[t], {k: self.panel.fields[k][t] for k in fields}
 
 
+class _Reject(Exception):
+    """A bar file that must be rejected without retrying."""
+
+
 class DirectoryStream:
     """One file per bar in ``inbox`` (``*.csv`` / ``*.parquet``), processed in name order.
 
@@ -58,11 +62,15 @@ class DirectoryStream:
     for ``stale_after`` seconds the stream reports ``feed_stale`` (once), and
     ``feed_resumed`` when bars come back. Reports go to ``on_status(kind, **info)``;
     the real-time engine connects it to its event log and alerts.
+
+    Inbox files are untrusted input: symbolic links and files over ``max_file_mb``
+    are rejected without being read, and bars can only update tickers already in
+    the history (others are ignored).
     """
 
     def __init__(self, inbox: str | Path, poll_seconds: float = 0.2, idle_timeout: float | None = None,
                  stale_after: float | None = None, settle_seconds: float = 5.0,
-                 on_status: Callable[..., None] | None = None):
+                 on_status: Callable[..., None] | None = None, max_file_mb: float = 64.0):
         self.inbox = Path(inbox)
         self.inbox.mkdir(parents=True, exist_ok=True)
         (self.inbox / "processed").mkdir(exist_ok=True)
@@ -70,10 +78,19 @@ class DirectoryStream:
         self.stale_after = stale_after if stale_after and stale_after > 0 else None
         self.settle = settle_seconds
         self.on_status = on_status
+        self.max_bytes = int(max_file_mb * 1024 * 1024)
         self._failing: dict[str, float] = {}
 
     def _files(self):
-        return sorted(p for p in self.inbox.iterdir() if p.is_file() and p.suffix.lower() in (".csv", ".parquet"))
+        out = []
+        for p in self.inbox.iterdir():
+            if p.suffix.lower() not in (".csv", ".parquet"):
+                continue
+            if p.is_symlink():  # could point anywhere on the machine: never follow it
+                self._reject(p, "symbolic links are not accepted")
+            elif p.is_file():
+                out.append(p)
+        return sorted(out)
 
     def _status(self, kind: str, **info) -> None:
         log.warning("%s %s", kind, info)
@@ -86,7 +103,12 @@ class DirectoryStream:
     def _read(self, f: Path):
         import pandas as pd
 
-        df = pd.read_parquet(f) if f.suffix.lower() == ".parquet" else pd.read_csv(f)
+        from .data.loaders import read_parquet
+
+        size = f.stat().st_size
+        if size > self.max_bytes:
+            raise _Reject(f"{size / 2**20:.1f} MB is over the {self.max_bytes / 2**20:g} MB limit")
+        df = read_parquet(f) if f.suffix.lower() == ".parquet" else pd.read_csv(f)
         df.columns = [str(c).strip().lower() for c in df.columns]
         missing = [c for c in ("ticker", "close") if c not in df.columns]
         if missing:
@@ -124,6 +146,10 @@ class DirectoryStream:
             for f in files:
                 try:
                     ts, df = self._read(f)
+                except _Reject as exc:  # final: no point waiting for it to settle
+                    self._failing.pop(f.name, None)
+                    self._reject(f, str(exc))
+                    continue
                 except Exception as exc:
                     first = self._failing.setdefault(f.name, time.monotonic())
                     if time.monotonic() - first >= self.settle:  # not a half-written file: quarantine it

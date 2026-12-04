@@ -2,22 +2,43 @@
 
 Serves one page that refreshes every two seconds from ``/api/state``, built from
 the files the engines already write (state JSON, track record, outbox, library).
-Read-only, two fixed routes, bound to localhost unless told otherwise.
 ``--snapshot out.html`` writes a self-contained copy to share.
+
+Security: the dashboard shows positions and P&L, so it is locked down.
+
+* Read-only, GET only, three fixed paths; everything else is 404.
+* Access token (the CLI generates one per start): the first visit carries
+  ``?token=...``, which is swapped for an HttpOnly, SameSite=Strict cookie and
+  removed from the address bar; scripts may send ``Authorization: Bearer``.
+* The Host header must name this server, which stops DNS-rebinding attacks in
+  which a web page re-points its own domain at 127.0.0.1 to read the API.
+* Content-Security-Policy pinned to the hash of the page's own script, no
+  third-party requests at all, framing forbidden, no caching, no server banner.
+* Optional TLS (``--tls-cert``/``--tls-key``) for access over a network.
+* Snapshots embed their data so that no string in it can end the script block.
 """
 
 from __future__ import annotations
 
+import base64
 import csv
+import hashlib
+import hmac
+import ipaddress
 import json
 import math
+import re
+import ssl
 import threading
+import time
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 
 from .pretrade import kill_status
 
-__all__ = ["collect", "serve", "snapshot", "make_server"]
+__all__ = ["collect", "serve", "snapshot", "make_server", "serve_in_background", "is_loopback"]
 
 
 def _read_json(path: Path):
@@ -117,13 +138,12 @@ def collect(state_dir) -> dict:
 PAGE = r"""<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AlphaSwarm Live</title>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@600;700&family=Inter:wght@400;600&display=swap">
 <style>
 /* VOICE operations monitor: calm, dense, every number live
    IDEA the engineering datasheet of the explainer, now a control-room readout
    PICTURE the live equity curve, large, with positions and events beside it
    COLOUR cobalt status strip, white or night ground, one blue series, red only for drawdown
-   TYPE Space Grotesk for figures, Inter for text
+   TYPE Space Grotesk for figures, Inter for text, when installed locally (no font downloads: the page makes no third-party requests)
    LAYOUT strip; KPI row; chart + positions; portfolio, events, library */
 :root{color-scheme:light dark;--bg:light-dark(#fff,#0a0d18);--ink:light-dark(#0b1020,#e8ecff);--muted:light-dark(#4a5170,#a3abc8);--line:light-dark(#d5dcf5,#2c386a);--zone:light-dark(#eef2ff,#111a36);--s1:light-dark(#257de0,#338ced);--neg:light-dark(#d33b3c,#eb6263);--cob:#1240e0}
 :root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
@@ -237,51 +257,180 @@ if (window.__DATA__) render(); else { poll(); setInterval(poll, 2000); }
 """
 
 
+def _script_json(obj) -> str:
+    """JSON that is safe inside an HTML <script> block: no string in it can close the block or start a comment."""
+    text = json.dumps(obj)
+    for ch, esc in (("<", "\\u003c"), (">", "\\u003e"), ("&", "\\u0026"), ("\u2028", "\\u2028"),
+                    ("\u2029", "\\u2029")):
+        text = text.replace(ch, esc)
+    return text
+
+
+def _script_hashes(html: str) -> str:
+    bodies = re.findall(r"<script>(.*?)</script>", html, flags=re.S)
+    return " ".join("'sha256-" + base64.b64encode(hashlib.sha256(b.encode()).digest()).decode() + "'" for b in bodies)
+
+
+def _csp(html: str, connect: str) -> str:
+    return (f"default-src 'none'; script-src {_script_hashes(html)}; style-src 'unsafe-inline'; img-src data:; "
+            f"connect-src {connect}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+
+
+PAGE_CSP = _csp(PAGE, "'self'")
+
+
 def snapshot(state_dir, out_path) -> Path:
-    data = json.dumps(collect(state_dir)).replace("</", "<\\/")
-    html = PAGE.replace("<script>\n{", f"<script>window.__DATA__ = {data};</script>\n<script>\n{{", 1)
+    html = PAGE.replace("<script>\n{", f"<script>window.__DATA__ = {_script_json(collect(state_dir))};</script>\n<script>\n{{", 1)
+    csp = _csp(html, "'none'")  # a file: no network access at all
+    meta = f'<meta http-equiv="Content-Security-Policy" content="{csp}">'
+    html = html.replace('<meta charset="utf-8">', '<meta charset="utf-8">' + meta, 1)
     out = Path(out_path)
     out.write_text(html, encoding="utf-8")
     return out
 
 
-def make_server(state_dir, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
+_COOKIE = "alphaswarm_dashboard"
+_LOOPBACK_NAMES = {"localhost", "127.0.0.1", "::1"}
+
+
+def is_loopback(host: str) -> bool:
+    host = host.strip("[]")
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _host_name(header: str) -> str:
+    """Host header without its port, lower case (``[::1]:8765`` -> ``::1``)."""
+    h = header.strip().lower()
+    if h.startswith("["):
+        return h[1:h.index("]")] if "]" in h else h
+    return h.rsplit(":", 1)[0] if h.count(":") == 1 else h
+
+
+def make_server(state_dir, host: str = "127.0.0.1", port: int = 8765, token: str | None = None,
+                allowed_hosts=(), tls_cert: str | None = None, tls_key: str | None = None,
+                cache_seconds: float = 1.0) -> ThreadingHTTPServer:
+    """The dashboard server. ``token``: required credential (None = no authentication, loopback only)."""
     sd = Path(state_dir)
+    if token is None and not is_loopback(host):
+        raise ValueError("a dashboard reachable from the network needs an access token")
+    tls = bool(tls_cert)
+    session = hmac.new(token.encode(), b"alphaswarm-dashboard-session", hashlib.sha256).hexdigest() if token else None
+    wildcard = host in ("0.0.0.0", "::", "")
+    allowed = {h.lower() for h in allowed_hosts} | _LOOPBACK_NAMES | ({host.strip("[]").lower()} if not wildcard else set())
+    check_host = bool(allowed_hosts) or not wildcard  # bound to every interface and no names given: rely on the token
+    cache = {"at": 0.0, "body": b""}
+    lock = threading.Lock()
+
+    def state_body() -> bytes:
+        with lock:  # bounded work per second, however many clients poll
+            if time.monotonic() - cache["at"] > cache_seconds:
+                cache["body"] = json.dumps(collect(sd)).encode()
+                cache["at"] = time.monotonic()
+            return cache["body"]
 
     class Handler(BaseHTTPRequestHandler):
-        def _send(self, code: int, body: bytes, ctype: str) -> None:
+        server_version = "alphaswarm"
+        sys_version = ""
+        timeout = 15  # drop connections that stall (slowloris)
+
+        def setup(self):
+            super().setup()
+            if isinstance(self.connection, ssl.SSLSocket):
+                self.connection.do_handshake()  # in this connection's thread, not the accept loop
+
+        def _headers(self, code: int, ctype: str, length: int, extra: dict | None = None) -> None:
             self.send_response(code)
             self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(length))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+            self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+            if ctype.startswith("text/html"):
+                self.send_header("Content-Security-Policy", PAGE_CSP)
+            if tls:
+                self.send_header("Strict-Transport-Security", "max-age=31536000")
+            for k, v in (extra or {}).items():
+                self.send_header(k, v)
             self.end_headers()
-            self.wfile.write(body)
+
+        def _send(self, code: int, body: bytes, ctype: str = "text/plain; charset=utf-8", extra=None) -> None:
+            self._headers(code, ctype, len(body), extra)
+            if self.command != "HEAD":
+                self.wfile.write(body)
+
+        def _authed(self) -> bool:
+            if token is None:
+                return True
+            auth = self.headers.get("Authorization", "")
+            if auth.startswith("Bearer ") and hmac.compare_digest(auth[7:].strip().encode(), token.encode()):
+                return True
+            try:
+                c = SimpleCookie(self.headers.get("Cookie", ""))
+            except Exception:
+                return False
+            m = c.get(_COOKIE)
+            return m is not None and hmac.compare_digest(m.value.encode(), session.encode())
 
         def do_GET(self):  # noqa: N802 - http.server API
-            route = self.path.split("?", 1)[0]
+            if check_host and _host_name(self.headers.get("Host", "")) not in allowed:
+                return self._send(403, b"forbidden: unexpected Host header")
+            url = urlsplit(self.path)
+            route = url.path
+            if token is not None and "token" in (q := parse_qs(url.query)):
+                if route in ("/", "/index.html") and hmac.compare_digest(q["token"][0].encode(), token.encode()):
+                    cookie = f"{_COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/" + ("; Secure" if tls else "")
+                    return self._send(303, b"", extra={"Location": "/", "Set-Cookie": cookie})  # token leaves the URL
+                return self._send(401, b"unauthorized")
+            if not self._authed():
+                return self._send(401, b"unauthorized: open the link with ?token=... that the dashboard printed")
             if route in ("/", "/index.html"):
                 self._send(200, PAGE.encode(), "text/html; charset=utf-8")
             elif route == "/api/state":
-                self._send(200, json.dumps(collect(sd)).encode(), "application/json")
+                self._send(200, state_body(), "application/json")
             else:
-                self._send(404, b"not found", "text/plain")
+                self._send(404, b"not found")
+
+        do_HEAD = do_GET
 
         def log_message(self, *args):  # keep the console quiet
             pass
 
-    return ThreadingHTTPServer((host, port), Handler)
+    class Server(ThreadingHTTPServer):
+        daemon_threads = True
+
+        def handle_error(self, request, client_address):  # failed handshakes and resets: not worth a traceback
+            pass
+
+    httpd = Server((host, port), Handler)
+    if tls:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+        ctx.load_cert_chain(tls_cert, tls_key)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True, do_handshake_on_connect=False)
+    return httpd
 
 
-def serve(state_dir, host: str = "127.0.0.1", port: int = 8765) -> None:
-    httpd = make_server(state_dir, host, port)
-    print(f"dashboard for {state_dir} at http://{host}:{httpd.server_address[1]}/  (Ctrl-C to stop)", flush=True)
+def serve(state_dir, host: str = "127.0.0.1", port: int = 8765, **kw) -> None:
+    httpd = make_server(state_dir, host, port, **kw)
+    scheme = "https" if kw.get("tls_cert") else "http"
+    shown = f"[{host}]" if ":" in host else host
+    link = f"{scheme}://{shown}:{httpd.server_address[1]}/" + (f"?token={kw['token']}" if kw.get("token") else "")
+    print(f"dashboard for {state_dir} at {link}  (Ctrl-C to stop)", flush=True)
     try:
         httpd.serve_forever()
     finally:
         httpd.server_close()
 
 
-def serve_in_background(state_dir, host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
-    httpd = make_server(state_dir, host, port)
+def serve_in_background(state_dir, host: str = "127.0.0.1", port: int = 0, **kw) -> ThreadingHTTPServer:
+    httpd = make_server(state_dir, host, port, **kw)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd

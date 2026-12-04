@@ -315,7 +315,7 @@ def cmd_realtime(args) -> int:
         if not rt.inbox:
             raise ValueError("live mode needs --inbox DIR (or realtime.inbox): one CSV/Parquet file per bar")
         history, source = panel, DirectoryStream(rt.inbox, poll_seconds=rt.poll_seconds,
-                                                 stale_after=rt.stale_after_seconds)
+                                                 stale_after=rt.stale_after_seconds, max_file_mb=rt.max_bar_file_mb)
         mode = f"watching {rt.inbox}"
     engine = RealtimeEngine(cfg, history=history)
     print(f"real-time engine | {panel.N} assets | {mode} | state {cfg.state_dir}", flush=True)
@@ -342,17 +342,36 @@ def cmd_realtime(args) -> int:
 
 
 def cmd_dashboard(args) -> int:
-    from .dashboard import serve, snapshot
+    import os
+    import secrets
+
+    from .dashboard import is_loopback, serve, snapshot
 
     if not Path(args.state).exists():
         raise FileNotFoundError(args.state)
     if args.snapshot:
         print(f"snapshot written to {snapshot(args.state, args.snapshot)}")
         return 0
-    if args.host not in ("127.0.0.1", "localhost"):
-        print("warning: the dashboard has no authentication; anyone who can reach this address can read it",
-              file=sys.stderr)
-    serve(args.state, args.host, args.port)
+    if bool(args.tls_cert) != bool(args.tls_key):
+        print("error: --tls-cert and --tls-key go together", file=sys.stderr)
+        return 2
+    local = is_loopback(args.host)
+    if args.no_token:
+        if not local:
+            print("error: --no-token is only allowed on a loopback address (127.0.0.1, ::1, localhost)",
+                  file=sys.stderr)
+            return 2
+        token = None
+    else:
+        token = args.token or os.environ.get("ALPHASWARM_DASHBOARD_TOKEN") or secrets.token_urlsafe(24)
+        if len(token) < 16:
+            print("error: the access token must be at least 16 characters", file=sys.stderr)
+            return 2
+    if not local and not args.tls_cert:
+        print("warning: serving to the network without TLS: the token and the data travel in clear text; "
+              "use --tls-cert/--tls-key or an SSH tunnel", file=sys.stderr)
+    serve(args.state, args.host, args.port, token=token, allowed_hosts=args.allow_host or (),
+          tls_cert=args.tls_cert, tls_key=args.tls_key)
     return 0
 
 
@@ -497,6 +516,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8765)
     p.add_argument("--snapshot", help="write a self-contained HTML file instead of serving")
+    p.add_argument("--token", help="access token (default: $ALPHASWARM_DASHBOARD_TOKEN, else a random one per start)")
+    p.add_argument("--no-token", action="store_true", help="no access token (loopback addresses only)")
+    p.add_argument("--allow-host", action="append", metavar="NAME",
+                   help="host name the dashboard may be reached by (repeatable; loopback names are always allowed)")
+    p.add_argument("--tls-cert", help="TLS certificate (PEM) to serve over https")
+    p.add_argument("--tls-key", help="TLS private key (PEM)")
     p.set_defaults(fn=cmd_dashboard)
 
     p = sub.add_parser("bench", help="measure speed on this machine and recommend a compute backend")

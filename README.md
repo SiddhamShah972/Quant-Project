@@ -203,7 +203,7 @@ All agents communicate only through publish/subscribe message buses. Every messa
 
 ```bash
 pip install -e ".[dev]"          # numpy, pandas, numba; extras: [fast] [llm] [yahoo] [parquet]
-pytest                           # 133 tests
+pytest                           # 143 tests
 alphaswarm bench                 # measure this machine: CPU backends, GPU if present, live latency
 alphaswarm dashboard --state runs/realtime   # live browser dashboard at http://127.0.0.1:8765
 alphaswarm halt --state runs/realtime        # kill switch (see Pre-trade controls); alphaswarm resume to undo
@@ -249,7 +249,7 @@ alphaswarm init-config > my_config.toml
 | `KILL` | Present only while the kill switch is on (`alphaswarm halt` / `resume`) |
 | `alerts.jsonl` | Every alert raised, whether or not a webhook is configured |
 
-`alphaswarm dashboard --state DIR` reads these files and shows them in a browser, refreshing every 2 seconds. It is read-only and serves only its own page and a JSON endpoint; it binds to localhost by default, because it has no authentication. `--snapshot out.html` writes a self-contained copy to share instead.
+`alphaswarm dashboard --state DIR` reads these files and shows them in a browser, refreshing every 2 seconds. It is read-only, binds to localhost and prints a link with a fresh access token on every start (see [Security](#security)). `--snapshot out.html` writes a self-contained copy to share instead.
 
 ### Data format
 

@@ -102,6 +102,11 @@ class ParseError(ValueError):
     pass
 
 
+# expressions also arrive from outside (LLM agent, CLI, state files): bound the work a single one can cause
+MAX_EXPR_CHARS = 2000
+MAX_NESTING = 24
+
+
 _TOKEN = re.compile(r"\s*(?:(?P<name>[A-Za-z_][A-Za-z0-9_]*)|(?P<num>\d+)|(?P<sym>[(),]))")
 
 
@@ -123,8 +128,11 @@ def parse(text: str, fields: set[str] | dict) -> Node:
     """Parse an expression string. Raises :class:`ParseError` with a precise message."""
     if not isinstance(text, str) or not text.strip():
         raise ParseError("empty expression")
+    if len(text) > MAX_EXPR_CHARS:
+        raise ParseError(f"expression longer than {MAX_EXPR_CHARS} characters")
     toks = _tokenise(text)
     pos = 0
+    depth = 0
 
     def peek():
         return toks[pos] if pos < len(toks) else None
@@ -140,6 +148,16 @@ def parse(text: str, fields: set[str] | dict) -> Node:
         return t
 
     def expr() -> Node:
+        nonlocal depth
+        depth += 1
+        if depth > MAX_NESTING:
+            raise ParseError(f"expression nested deeper than {MAX_NESTING} levels")
+        try:
+            return _expr()
+        finally:
+            depth -= 1
+
+    def _expr() -> Node:
         name = take()
         if not re.match(r"[A-Za-z_]", name):
             raise ParseError(f"expected an operator or field, found {name!r}")
