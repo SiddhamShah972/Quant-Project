@@ -24,7 +24,7 @@ from typing import Callable
 import numpy as np
 
 from .alerts import Alerter
-from .security import AuditLog, load_key
+from .security import AuditLog, load_key, secure_state_dir
 from .agents.operations import (
     DataAgent,
     DeploymentAgent,
@@ -96,8 +96,7 @@ class Autopilot:
     def __init__(self, cfg: RunConfig, history: MarketPanel | None = None, llm_client=None, loader=None):
         self.cfg = cfg
         set_periods_per_year(cfg.backtest.bars_per_year)
-        self.state_dir = Path(cfg.state_dir)
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir = secure_state_dir(cfg.state_dir, cfg.security.private_state)
         self._lock = _Lock(self.state_dir / ".autopilot.lock")
         self._lock.acquire()
         try:

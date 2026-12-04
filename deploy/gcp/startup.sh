@@ -75,7 +75,10 @@ if [[ "$DRY" != 1 ]]; then
   fi
 fi
 
-RUN="/usr/bin/docker run --rm --name alphaswarm-$MODE --env-file $ENVFILE -v $DATA:/data --log-driver=gcplogs $IMAGE $MODE $ARGS"
+# hardened: read-only root filesystem (writes go to /data and a small /tmp), no Linux capabilities,
+# no privilege escalation, bounded process count; the image already runs as an unprivileged user
+HARDEN="--read-only --tmpfs /tmp:rw,nosuid,nodev,size=512m --cap-drop ALL --security-opt no-new-privileges --pids-limit 2048"
+RUN="/usr/bin/docker run --rm --name alphaswarm-$MODE $HARDEN --env-file $ENVFILE -v $DATA:/data --log-driver=gcplogs $IMAGE $MODE $ARGS"
 
 if [[ "$MODE" == realtime ]]; then
   cat > "$UNITS/alphaswarm.service" <<UNIT

@@ -2,6 +2,7 @@
 #   docker build -t alphaswarm .                 # runs the test suite during the build
 #   docker run --rm alphaswarm bench
 #   docker run -d -v $PWD/data:/data alphaswarm realtime --config /data/config.toml --inbox /data/inbox
+# Hardened (as on Google Cloud): --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges
 # Behind a TLS-inspecting corporate proxy, pass its CA as a build secret (not stored in the image):
 #   docker build --secret id=ca,src=/path/to/corporate-ca.pem --build-arg HTTPS_PROXY=$HTTPS_PROXY -t alphaswarm .
 # mirror.gcr.io is Google's Docker Hub mirror: no anonymous rate limits, fast from Cloud Build

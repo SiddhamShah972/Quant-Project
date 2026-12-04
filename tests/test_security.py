@@ -273,3 +273,96 @@ def test_autopilot_signs_orders_and_audits(tmp_path, monkeypatch):
     rep = verify_state(tmp_path, KEY)
     assert rep["ok"], rep["problems"]
     assert rep["track_rows"] > 20 and rep["last_orders"]["signed"]
+
+
+# ---------------------------------------------------------------------------
+# secure defaults
+# ---------------------------------------------------------------------------
+
+
+def test_state_directory_is_private_and_posture_is_reported(tmp_path, monkeypatch):
+    import os
+    import stat
+
+    from alphaswarm.config import RunConfig
+    from alphaswarm.security import posture, secure_state_dir
+
+    d = tmp_path / "book"
+    d.mkdir()
+    os.chmod(d, 0o777)
+    cfg = RunConfig()
+    cfg.state_dir = str(d)
+    monkeypatch.delenv("ALPHASWARM_SIGNING_KEY", raising=False)
+    levels = {lvl for lvl, msg in posture(d, cfg) if str(d) in msg}
+    assert "FAIL" in levels, "a world-writable book is a failure"
+    secure_state_dir(d)
+    mode = stat.S_IMODE(d.stat().st_mode)
+    assert mode & 0o027 == 0 and mode & 0o700 == 0o700, oct(mode)
+    findings = posture(d, cfg)
+    assert ("OK", f"{d}: no access for other users") in findings
+    assert any(lvl == "WARN" and "no signing key" in msg for lvl, msg in findings)
+    cfg.alerts.webhook_url = "https://hooks.slack.com/services/x"
+    assert any("secret" in msg for lvl, msg in posture(d, cfg) if lvl == "WARN")
+    monkeypatch.setenv("ALPHASWARM_SIGNING_KEY", "short")
+    assert any(lvl == "FAIL" for lvl, _ in posture(d, cfg))
+
+
+def test_engines_create_private_state(tmp_path):
+    import stat
+
+    from alphaswarm.data.synthetic import SyntheticConfig, generate_market
+    from alphaswarm.realtime import RealtimeEngine
+
+    cfg = _engine_cfg(tmp_path / "new_book")
+    RealtimeEngine(cfg, history=generate_market(SyntheticConfig(n_assets=30, n_days=300, seed=1))).close()
+    assert stat.S_IMODE((tmp_path / "new_book").stat().st_mode) & 0o027 == 0
+
+
+def test_read_only_numba_cache_falls_back_to_a_private_temp_dir(tmp_path, monkeypatch):
+    import os
+    import stat
+
+    numba_config = pytest.importorskip("numba.core.config")
+    from alphaswarm.expr.kernels import _ensure_writable_cache
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    (seed / "kernel.nbi").write_text("cached")
+    blocker = tmp_path / "file"
+    blocker.write_text("x")
+    monkeypatch.setattr(numba_config, "CACHE_DIR", str(blocker / "cache"))  # cannot be created, even by root
+    _ensure_writable_cache()
+    new = numba_config.CACHE_DIR
+    assert new != str(blocker / "cache") and os.path.isdir(new)
+    assert stat.S_IMODE(os.stat(new).st_mode) == 0o700, "private, never a predictable shared path"
+    monkeypatch.setattr(numba_config, "CACHE_DIR", str(seed))
+    os.chmod(seed, 0o500)
+    try:
+        if os.access(seed, os.W_OK):  # root ignores permission bits: the read-only case is covered above
+            return
+        _ensure_writable_cache()
+        assert (numba_config.CACHE_DIR != str(seed)
+                and open(os.path.join(numba_config.CACHE_DIR, "kernel.nbi")).read() == "cached"), "seeded copy"
+    finally:
+        os.chmod(seed, 0o700)
+
+
+def test_audit_log_resumes_large_logs_from_the_tail(tmp_path):
+    from alphaswarm.security import AuditLog, verify_audit
+
+    path = tmp_path / "audit.log"
+    a = AuditLog(path, KEY)
+    for i in range(3000):  # several hundred KB: more than one read window
+        a.append("pnl", {"net": f"{i:.10f}", "pad": "x" * 60})
+    a.close()
+    b = AuditLog(path, KEY)
+    assert b.seq == 3000
+    b.append("event", {"kind": "resumed"})
+    b.close()
+    with open(path, "a") as fh:
+        fh.write('{"seq": 3002, "partial": "' + "y" * 100000)  # a torn line longer than the read window
+    c = AuditLog(path, KEY)
+    assert c.seq == 3001
+    c.close()
+    rep = verify_audit(path, KEY)
+    assert rep["ok"] and rep["entries"] == 3001

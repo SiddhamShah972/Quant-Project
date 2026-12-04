@@ -101,6 +101,10 @@ default network allows SSH from anywhere, and restrict it if so.
 - The image builds, passes the full test suite during the build, and runs bench, real time and
   the autopilot. Tested locally with Docker.
 - Graceful shutdown on `docker stop` is tested: exit code 130, state and report saved.
+- The hardened run flags (read-only root filesystem, `--cap-drop ALL`, `no-new-privileges`, process
+  limit, unprivileged user) were tested locally with Docker: bench and a real-time replay with
+  background research run, the state directory is created owner/group-only and the signed audit
+  log verifies.
 - The scripts pass `bash -n` and `shellcheck`, and the start-up script's generated systemd units
   were inspected in dry-run mode (`ALPHASWARM_DRY_RUN=1`).
 - The Google Cloud commands themselves have not been run against a real project from this

@@ -295,6 +295,19 @@ def cmd_verify(args) -> int:
     return 0 if rep["ok"] else 3
 
 
+def cmd_security_check(args) -> int:
+    from .security import posture
+
+    cfg = _load_cfg(args)
+    findings = posture(cfg.state_dir, cfg, args.config)
+    for level, msg in findings:
+        print(f"{level:4s}  {msg}")
+    fails = sum(level == "FAIL" for level, _ in findings)
+    warns = sum(level == "WARN" for level, _ in findings)
+    print(f"\n{fails} failure(s), {warns} warning(s). See SECURITY.md.")
+    return 1 if fails else 0
+
+
 def cmd_keygen(args) -> int:
     import secrets
 
@@ -547,6 +560,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--key-env", default="ALPHASWARM_SIGNING_KEY", help="environment variable holding the key")
     p.set_defaults(fn=cmd_verify)
 
+    p = sub.add_parser("security-check", help="report on the security of a deployment (permissions, keys, audit)")
+    p.add_argument("--state", required=True)
+    p.add_argument("--config")
+    p.set_defaults(fn=cmd_security_check)
+
     p = sub.add_parser("keygen", help="print a new random signing key")
     p.set_defaults(fn=cmd_keygen)
 
@@ -579,7 +597,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hypotheses", type=int, default=30)
     p.set_defaults(fn=cmd_bench)
 
-    p = sub.add_parser("status", help="summary of an autopilot state directory")
+    p = sub.add_parser("status", help="summary of an autopilot or real-time state directory")
     p.add_argument("--state", required=True)
     p.set_defaults(fn=cmd_status)
 

@@ -126,6 +126,28 @@ alphaswarm alert-test
 
 Both engines then post an alert for kill-switch changes, a halted book, deployments, factor retirements, de-risking and re-risking, binding limits, research, execution and agent failures, crashes, starts and stops (`alerts.events`). Each post has a readable `text` line plus the structured event. Posts go through a background queue with timeouts and retries, so a slow or failing webhook never delays an order. Repeats of one kind are limited to one per `alerts.min_interval_seconds`, and the next alert says how many were held back. Every alert is also appended to `alerts.jsonl` in the state directory, with or without a webhook. The URL is a secret: keep it in the environment (or Secret Manager on Google Cloud), not in the config file. It is never logged, and plain `http` is refused except for localhost.
 
+## Security
+
+AlphaSwarm writes orders, so it is built to be hard to misuse and to show when someone has tried. Details and the threat model are in [`SECURITY.md`](SECURITY.md).
+
+```bash
+alphaswarm keygen                                   # 256-bit signing key
+export ALPHASWARM_SIGNING_KEY=<key>                 # orders and the audit log are now signed
+alphaswarm verify --state runs/live                 # audit chain, track record and latest orders intact?
+alphaswarm security-check --state runs/live         # permissions, keys, secrets, limits, dependencies
+```
+
+* **Signed orders.** Each order manifest carries the SHA-256 of its targets file, an increasing sequence number and an HMAC-SHA256 signature. Your OMS checks them with a few lines of standard-library Python (in `SECURITY.md`) and rejects orders that were altered, forged or replayed.
+* **Tamper-evident history.** `audit.log` hash-chains every order batch, P&L row, deployment and event. Editing the track record, deleting a bad day, or rewriting the log without the key is detected by `alphaswarm verify`. The out-of-sample record can be shown to be the one the engine wrote.
+* **Dashboard.** It is protected by an access token, a DNS-rebinding guard and a strict Content-Security-Policy, makes no third-party requests, and can serve over TLS.
+* **Untrusted data is kept as data.**
+  * Ticker names that could become spreadsheet formulas in order files are refused.
+  * Inbox symlinks and oversized files are rejected unread, and malformed files are quarantined.
+  * Expressions are parsed by the project's own grammar, with size limits; there is no `eval` and no pickle of outside data.
+  * Parquet reading refuses PyArrow versions affected by a known code-execution bug.
+* **Secrets stay out of files.** Keys and webhook URLs come from environment variables, or from Secret Manager on Google Cloud, and are never logged.
+* **Least privilege.** The state directory is closed to other users. The container runs unprivileged, and on Google Cloud also with a read-only root filesystem, no Linux capabilities and no privilege escalation.
+
 ## Speed and compute
 
 | Universe | NumPy | Compiled kernels (numba, 4 cores) | Speed-up |
@@ -144,7 +166,8 @@ Both engines then post an alert for kill-switch changes, a halted book, deployme
 ```bash
 docker build -t alphaswarm .                       # the build runs the full test suite
 docker run --rm alphaswarm bench
-docker run -d -v $PWD/data:/data alphaswarm realtime --config /data/config.toml --inbox /data/inbox --state /data/state
+docker run -d --read-only --tmpfs /tmp --cap-drop ALL --security-opt no-new-privileges \
+  -e ALPHASWARM_SIGNING_KEY -v $PWD/data:/data alphaswarm realtime --config /data/config.toml --inbox /data/inbox --state /data/state
 PROJECT=my-project ./deploy/gcp/deploy.sh realtime # always-on VM with a persistent disk and Cloud Logging
 PROJECT=my-project ./deploy/gcp/bench_gpu.sh       # measure a T4 GPU for a few minutes, then delete it
 ```
@@ -193,6 +216,7 @@ All agents communicate only through publish/subscribe message buses. Every messa
 | Incomplete-bar guard, stale-data guard, unreadable bar files quarantined, silent-feed watchdog, research failures isolated (trading continues), agent failures isolated by the bus | One bad input or bug halting the system, or a dead feed going unnoticed |
 | Exclusive lock per state directory; atomic state writes; resume from the last completed cycle | Two processes trading one book, corrupted state, lost work |
 | Kill switch (`alphaswarm halt`) and hard pre-trade limits on every order batch; the paper book records what was sent | A runaway model, fat-finger orders, trading more than the market can absorb |
+| Signed orders, hash-chained audit log, `alphaswarm verify` (see [Security](#security)) | Orders altered on the way to the OMS, a doctored track record |
 | A book that goes flat (kill switch, or every factor retired) always sends closing orders to the outbox | The OMS holding positions the system believes are closed |
 | Alerts to a webhook (Slack, Teams, ...) on halts, retirements, de-risking, deployments, failures, starts and stops; delivered off the decision path, rate limited | Nobody noticing that an unattended system did something important, or stopped |
 | Strict config validation, deterministic runs per seed, holdout-view counter | Silent misconfiguration, irreproducibility, quiet peeking |
@@ -203,7 +227,7 @@ All agents communicate only through publish/subscribe message buses. Every messa
 
 ```bash
 pip install -e ".[dev]"          # numpy, pandas, numba; extras: [fast] [llm] [yahoo] [parquet]
-pytest                           # 143 tests
+pytest                           # 153 tests
 alphaswarm bench                 # measure this machine: CPU backends, GPU if present, live latency
 alphaswarm dashboard --state runs/realtime   # live browser dashboard at http://127.0.0.1:8765
 alphaswarm halt --state runs/realtime        # kill switch (see Pre-trade controls); alphaswarm resume to undo
@@ -248,6 +272,7 @@ alphaswarm init-config > my_config.toml
 | `pipeline.jsonl`, `messages.jsonl` | Audit trails of every agent message |
 | `KILL` | Present only while the kill switch is on (`alphaswarm halt` / `resume`) |
 | `alerts.jsonl` | Every alert raised, whether or not a webhook is configured |
+| `audit.log` | Hash-chained (signed with a key) record of orders, P&L rows, deployments and events |
 
 `alphaswarm dashboard --state DIR` reads these files and shows them in a browser, refreshing every 2 seconds. It is read-only, binds to localhost and prints a link with a fresh access token on every start (see [Security](#security)). `--snapshot out.html` writes a self-contained copy to share instead.
 
@@ -357,6 +382,9 @@ Its proposals pass through exactly the same evaluation and critic gates as every
 | `critic.max_style_r2` | 1.0 (off) | Reject factors whose returns known styles explain this well |
 | `limits.max_weight / max_gross / max_participation / max_turnover` | all 0 (off) | Hard pre-trade limits on every order batch |
 | `alerts.webhook_url_env / events / min_interval_seconds` | `ALPHASWARM_WEBHOOK_URL` / important kinds / 300 | Where alerts go, which events alert, rate limit |
+| `security.signing_key_env / require_signing` | `ALPHASWARM_SIGNING_KEY` / off | Signing key for orders and the audit log; refuse to start without one |
+| `security.audit_log / private_state` | on / on | Tamper-evident audit log; state directory closed to other users |
+| `realtime.max_bar_file_mb` | 64 | Larger inbox files are rejected unread |
 
 ---
 
@@ -381,10 +409,12 @@ alphaswarm/
   dashboard.py         live browser dashboard for a state directory
   pretrade.py          kill switch and hard pre-trade limits
   alerts.py            webhook alerts and the alert log
+  security.py          signed orders, audit log, verification, security posture check
   live.py, report.py, cli.py
 docs/how_it_works.html animated visual explainer (open in a browser)
 deploy/gcp/            Cloud Build config, VM start-up script, deploy and GPU-benchmark scripts
 Dockerfile, Dockerfile.gpu
+SECURITY.md            threat model, controls, key handling, OMS-side order verification
 tests/                 operators vs pandas, kernels vs reference, GPU in the CUDA simulator, no-lookahead,
                        streaming == batch, bus/memory, loaders, swarm, autopilot, real-time engine
 ```

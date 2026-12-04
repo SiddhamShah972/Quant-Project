@@ -35,7 +35,7 @@ from .config import SecurityConfig
 log = logging.getLogger("alphaswarm.security")
 
 __all__ = ["load_key", "canonical", "file_sha256", "seal_manifest", "verify_manifest", "AuditLog", "verify_audit",
-           "verify_state", "spec_digest", "MIN_KEY_CHARS"]
+           "verify_state", "spec_digest", "MIN_KEY_CHARS", "secure_state_dir", "posture"]
 
 MIN_KEY_CHARS = 32
 
@@ -71,6 +71,26 @@ def file_sha256(path) -> str:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def secure_state_dir(path, private: bool = True) -> Path:
+    """Create the state directory; with ``private``, other users get no access and the group cannot write.
+
+    The group keeps read access so that an OMS account in the same group can read the outbox.
+    """
+    p = Path(path)
+    p.mkdir(parents=True, exist_ok=True)
+    if private and os.name == "posix":
+        try:
+            st = p.stat()
+            if st.st_uid == os.getuid():
+                mode = st.st_mode & 0o777
+                safe = mode & ~0o027  # no group write, nothing for others
+                if safe != mode:
+                    os.chmod(p, safe)
+        except OSError as exc:  # e.g. a mount that does not support chmod: say so, carry on
+            log.warning("cannot restrict permissions of %s: %s", p, exc)
+    return p
 
 
 def spec_digest(spec) -> str | None:
@@ -143,23 +163,31 @@ class AuditLog:
         self._resume()
 
     def _resume(self) -> None:
+        """Continue the chain from the last complete entry (reads only the end of the file)."""
         if not self.path.exists():
             return
-        with open(self.path, "rb") as fh:
-            data = fh.read()
-        if not data:
-            return
-        end = len(data)
-        if not data.endswith(b"\n"):  # a crash mid-write left half a line: it was never a complete entry
-            cut = data.rfind(b"\n") + 1
-            log.warning("audit log: removing an incomplete last entry (%d bytes) left by a crash", end - cut)
-            with open(self.path, "r+b") as fh:
-                fh.truncate(cut)
-            data = data[:cut]
-            if not data:
+        with open(self.path, "r+b") as fh:
+            size = fh.seek(0, os.SEEK_END)
+            if size == 0:
                 return
-        last = data.rstrip(b"\n").rsplit(b"\n", 1)[-1]
-        entry = json.loads(last)
+            chunk, tail = 1 << 16, b""
+            pos = size
+            while pos > 0:  # read backwards until the tail holds a complete last line
+                step = min(chunk, pos)
+                pos -= step
+                fh.seek(pos)
+                tail = fh.read(step) + tail
+                if tail.rstrip(b"\n").count(b"\n") >= 1 or pos == 0:
+                    break
+            if not tail.endswith(b"\n"):  # a crash mid-write left half a line: it was never a complete entry
+                cut = tail.rfind(b"\n") + 1
+                log.warning("audit log: removing an incomplete last entry (%d bytes) left by a crash", len(tail) - cut)
+                fh.truncate(pos + cut)
+                tail = tail[:cut]
+        lines = tail.rstrip(b"\n").rsplit(b"\n", 1)
+        if not lines[-1]:
+            return
+        entry = json.loads(lines[-1])
         self.seq, self.prev = int(entry["seq"]), str(entry["hash"])
         if entry.get("alg") != self.alg:
             log.warning("audit log was written with %s, continuing with %s (a signing key was added or removed)",
@@ -266,3 +294,93 @@ def verify_state(state_dir, key: bytes | None = None) -> dict:
             problems.append("latest orders: differ from the last audited order batch")
     rep.update(problems=problems, ok=not problems, track_rows=len(rows))
     return rep
+
+
+# =============================================================================
+# posture check
+# =============================================================================
+
+
+def posture(state_dir, cfg, config_path=None) -> list[tuple[str, str]]:
+    """Security findings for a deployment: ``[(level, message)]`` with level ``FAIL`` / ``WARN`` / ``OK`` / ``INFO``."""
+    import re
+    import stat as st
+
+    out: list[tuple[str, str]] = []
+    sd = Path(state_dir)
+
+    def add(level, msg):
+        out.append((level, msg))
+
+    # who runs it
+    if os.name == "posix" and os.geteuid() == 0:
+        add("WARN", "running as root: run the engine as an unprivileged user (the container image does)")
+    # state directory
+    if sd.exists() and os.name == "posix":
+        mode = sd.stat().st_mode
+        if mode & st.S_IWOTH:
+            add("FAIL", f"{sd} is writable by every user: anyone could drop a KILL file or change orders")
+        elif mode & st.S_IWGRP:
+            add("WARN", f"{sd} is writable by its group (security.private_state removes this)")
+        if mode & st.S_IROTH:
+            add("WARN", f"{sd} is readable by every user: positions and P&L are visible")
+        if not mode & (st.S_IWOTH | st.S_IWGRP | st.S_IROTH):
+            add("OK", f"{sd}: no access for other users")
+    elif not sd.exists():
+        add("INFO", f"{sd} does not exist yet")
+    # signing key and audit log
+    try:
+        key = load_key(cfg.security)
+    except ValueError as exc:
+        key = None
+        add("FAIL", str(exc))
+    else:
+        if key is None:
+            add("WARN", f"no signing key (${cfg.security.signing_key_env}): orders are not signed and the audit "
+                        "log is only hash-chained; make one with: alphaswarm keygen")
+        else:
+            add("OK", "signing key present: orders and the audit log are signed")
+    if not cfg.security.audit_log:
+        add("WARN", "security.audit_log is off: no tamper-evident record")
+    elif (sd / "audit.log").exists():
+        rep = verify_state(sd, key)
+        if rep["ok"]:
+            add("OK", f"audit log intact ({rep['entries']} entries), track record and latest orders match it")
+        else:
+            add("FAIL", "integrity: " + "; ".join(rep["problems"][:3]))
+    elif (sd / "track_record.csv").exists():
+        add("WARN", "trading history without an audit log (written by an older version): history so far is "
+                    "not tamper-evident; new entries will be")
+    # secrets in files
+    if cfg.alerts.webhook_url:
+        add("WARN", "alerts.webhook_url is written in the config file: it is a secret, use alerts.webhook_url_env")
+    if config_path and Path(config_path).exists() and os.name == "posix":
+        text = Path(config_path).read_text(encoding="utf-8", errors="replace")
+        if re.search(r"hooks\.slack\.com|webhook\.office\.com|discord(app)?\.com/api/webhooks", text):
+            add("WARN", f"{config_path} contains a webhook URL")
+        if Path(config_path).stat().st_mode & st.S_IWOTH:
+            add("FAIL", f"{config_path} is writable by every user")
+    for p in (sd / "config.json",):
+        if p.exists() and cfg.alerts.webhook_url and os.name == "posix" and p.stat().st_mode & st.S_IROTH:
+            add("WARN", f"{p} holds the webhook URL and is readable by every user")
+    # controls
+    from .pretrade import kill_status, limits_enabled
+
+    if kill_status(sd):
+        add("INFO", "kill switch is ON")
+    if not limits_enabled(cfg.limits):
+        add("INFO", "no hard pre-trade limits set ([limits]): consider max_weight, max_gross and max_participation")
+    else:
+        add("OK", "hard pre-trade limits set")
+    if not cfg.security.private_state:
+        add("WARN", "security.private_state is off")
+    # dependencies
+    try:
+        import pyarrow
+
+        v = tuple(int(re.match(r"\d*", x).group() or 0) for x in pyarrow.__version__.split(".")[:3])
+        if v < (14, 0, 1):
+            add("FAIL", f"pyarrow {pyarrow.__version__} is open to CVE-2023-47248: upgrade to >= 14.0.1")
+    except ImportError:
+        pass
+    return out

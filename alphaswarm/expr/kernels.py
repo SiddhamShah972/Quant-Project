@@ -29,7 +29,48 @@ __all__ = ["HAVE_NUMBA", "warmup"]
 
 _RESYNC = 128  # exact recomputation interval for sliding statistics
 
+
+def _ensure_writable_cache() -> None:
+    """``cache=True`` needs a writable numba cache directory when the kernels are defined.
+
+    On a read-only filesystem (a hardened container) use a fresh private temporary
+    directory, seeded with the precompiled cache so start-up stays warm. Never a
+    predictable shared path: numba cache files are pickles, and a directory another
+    user could create first would let them run code in this process.
+    """
+    import os
+    import shutil
+    import tempfile
+
+    from numba.core import config
+
+    def writable(d: str) -> bool:
+        try:
+            os.makedirs(d, exist_ok=True)
+            tempfile.TemporaryFile(dir=d).close()
+            return True
+        except OSError:
+            return False
+
+    current = config.CACHE_DIR
+    if current and writable(current):
+        return
+    if not current and writable(os.path.join(os.path.dirname(os.path.abspath(__file__)), "__pycache__")):
+        return
+    try:
+        alt = tempfile.mkdtemp(prefix="alphaswarm-numba-")  # 0700, unique
+    except OSError:
+        return  # nowhere writable: numba reports it
+    if current and os.path.isdir(current):
+        try:
+            shutil.copytree(current, alt, dirs_exist_ok=True)
+        except OSError:
+            pass
+    config.CACHE_DIR = alt
+
+
 if HAVE_NUMBA:
+    _ensure_writable_cache()
     _jit = dict(cache=True, nogil=True)
 
     # ------------------------------------------------------------------

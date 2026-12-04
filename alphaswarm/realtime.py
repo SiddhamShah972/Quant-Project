@@ -48,7 +48,7 @@ from .expr.ops import OPS, EvalContext, cs_rank, cs_zscore, grp_demean
 from .live import build_stack, health_table, spec_weights
 from .memory import FactorRecord, KnowledgeBase, atomic_write_json
 from .pretrade import apply_limits, kill_status, limits_enabled, trailing_adv
-from .security import AuditLog, load_key, seal_manifest, spec_digest
+from .security import AuditLog, load_key, seal_manifest, secure_state_dir, spec_digest
 
 log = logging.getLogger("alphaswarm.realtime")
 
@@ -436,8 +436,7 @@ class RealtimeEngine:
         self.cfg = cfg
         set_periods_per_year(cfg.backtest.bars_per_year)
         _set_threads(cfg.realtime.live_threads)  # small per-bar work: threads only add overhead and contention
-        self.state_dir = Path(cfg.state_dir)
-        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.state_dir = secure_state_dir(cfg.state_dir, cfg.security.private_state)
         self._lock = _Lock(self.state_dir / ".autopilot.lock")  # one trading process per book
         self._lock.acquire()
         self.alerts = Alerter(cfg.alerts, self.state_dir, "realtime")
