@@ -86,7 +86,10 @@ def test_state_persists_and_second_run_builds_on_first(planted_run):
     sw2 = Swarm(sw.cfg)
     assert sw2.kb.n_trials == kb_trials
     assert {k: list(v) for k, v in sw2.researcher.bandit.items()} == bandit
-    assert sw2.ctx.policy.as_dict() == policy
+    base = sw2.meta.base  # learned policy is restored halfway between what was learned and the defaults
+    for k in ("complexity_penalty", "submit_threshold", "immigrant_frac", "novelty_penalty"):
+        assert abs(getattr(sw2.ctx.policy, k) - (0.5 * policy[k] + 0.5 * base[k])) < 1e-9, k
+    assert sw2.researcher.seeds, "best hypotheses carry over to the next run"
     assert [r.expr for r in sw2.kb.active_factors()] == [r.expr for r in sw.kb.active_factors()]
     assert sw2.round_offset == sw.cfg.search.rounds
     # already-tested hypotheses are not paid for twice
@@ -192,3 +195,21 @@ def test_deterministic_given_seed(tmp_path):
     strip = lambda h: [{k: v for k, v in r.items() if k != "seconds"} for r in h]  # noqa: E731
     assert strip(ha) == strip(hb)
     assert np.array_equal(sorted(a.kb.ledger), sorted(b.kb.ledger))
+
+
+def test_release_frees_a_swarm_without_waiting_for_the_garbage_collector(tmp_path):
+    import gc
+    import weakref
+
+    sw = Swarm(small_cfg(tmp_path, rounds=1))
+    sw.run()
+    ref_ev = weakref.ref(sw.ctx.evaluator)
+    ref_researcher = weakref.ref(sw.researcher)
+    gc.disable()
+    try:
+        sw.release()
+        del sw
+        assert ref_researcher() is None, "agents must be freed by reference counting alone"
+        assert ref_ev() is None, "the sub-expression cache must be freed immediately"
+    finally:
+        gc.enable()

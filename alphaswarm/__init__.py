@@ -1,11 +1,15 @@
 """AlphaSwarm: a self-improving multi-agent system for systematic alpha research.
 
-Agents (research, LLM research, evaluation, critic, portfolio, meta) cooperate
-over a message bus to discover equity factors, test them out-of-sample with
-multiple-testing control, combine survivors into a tradable portfolio, and
-adapt their own search policy from the results.
+Research agents (research, LLM research, evaluation, critic, portfolio, meta)
+discover equity factors, test them out-of-sample with multiple-testing control
+and combine survivors into a tradable portfolio. Operational agents (data,
+monitor, research director, deployment, execution) close the loop: ingest new
+data, retire decaying factors, decide when to research, deploy only portfolios
+that beat the incumbent, generate orders and paper-trade them, and feed the
+live results back into research.
 """
 
+from .autopilot import Autopilot
 from .config import RunConfig
 from .data.loaders import from_long_frame, load_table, load_yfinance
 from .data.panel import MarketPanel, UniverseConfig
@@ -13,6 +17,7 @@ from .data.synthetic import SyntheticConfig, generate_market
 from .orchestrator import Swarm, load_panel
 
 __all__ = [
+    "Autopilot",
     "RunConfig",
     "Swarm",
     "MarketPanel",

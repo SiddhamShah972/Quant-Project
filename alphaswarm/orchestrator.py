@@ -66,16 +66,26 @@ def _eval_stack(panel: MarketPanel, cfg: RunConfig, cache_bytes: int):
 
 
 class Swarm:
-    def __init__(self, cfg: RunConfig, panel: MarketPanel | None = None, llm_client=None):
+    def __init__(
+        self,
+        cfg: RunConfig,
+        panel: MarketPanel | None = None,
+        llm_client=None,
+        kb: KnowledgeBase | None = None,
+        deploy: bool = True,
+    ):
+        """``deploy=False`` leaves the saved (champion) portfolio untouched; the
+        autopilot's deployment agent decides whether the new one replaces it."""
         self.cfg = cfg
+        self.deploy = deploy
         self.full_panel = panel if panel is not None else load_panel(cfg.data)
         self.state_dir = Path(cfg.state_dir)
-        self.kb = KnowledgeBase(self.state_dir)
+        self.kb = kb if kb is not None else KnowledgeBase(self.state_dir)
         fp = self.full_panel.fingerprint()
         prev = self.kb.meta.get("fingerprint")
         self.data_changed = prev is not None and prev != fp
         if self.data_changed:
-            log.warning("data differs from the previous run in %s: library will be re-validated", self.state_dir)
+            log.info("data differs from the previous run in %s: library will be re-validated", self.state_dir)
         self.kb.meta["fingerprint"] = fp
 
         self.segments = make_segments(self.full_panel.T, cfg.split, cfg.backtest.delay)
@@ -117,6 +127,7 @@ class Swarm:
                 except Exception as exc:  # corrupt or outdated state must not block a run
                     log.warning("could not restore state for %s: %s", a.name, exc)
         self.researcher.grammar.limits.max_depth = policy.max_depth
+        self.researcher.learn_from_retirements(self.kb)
         self.round_offset = int(self.kb.meta.get("rounds_total", 0))
         self.history: list[dict] = []
         self.final_spec: PortfolioSpec | None = None
@@ -155,13 +166,8 @@ class Swarm:
                     progress(snap)
         finally:
             self.final_spec = self.portfolio.finalize()
-            if self.final_spec is not None:
-                self.kb.portfolio_spec = {
-                    **self.final_spec.to_dict(),
-                    "fitted_through": str(self.full_panel.dates[self.segments.validation.stop - 1]),
-                    "backtest": vars(self.cfg.backtest),
-                    "universe": vars(self.cfg.universe),
-                }
+            if self.final_spec is not None and self.deploy:
+                self.kb.portfolio_spec = self.spec_record(self.final_spec)
             self.kb.meta.setdefault("runs", []).append(
                 {"run_id": self.run_id, "rounds": len(self.history), "library": len(self.kb.active_factors())}
             )
@@ -169,6 +175,34 @@ class Swarm:
             self.evaluator.close()
             self.bus.close()
         return self.history
+
+    def release(self) -> None:
+        """Free memory now: drop caches and break agent <-> bus reference cycles.
+
+        A long-running autopilot creates a swarm per research run. Without this,
+        each discarded swarm (with its sub-expression cache) waits for Python's
+        cyclic garbage collector, which may not run for a long time, so memory
+        grows by hundreds of MB per research run.
+        """
+        self.ctx.evaluator.clear()
+        self.ctx.store._runs.clear()
+        self.ctx.store._protected.clear()
+        self.bus.close()
+        self.bus._subs.clear()
+        self.bus._queue.clear()
+        for a in self.agents:
+            a.bus = None
+        self.agents = []
+        self.researcher = self.evaluator = self.critic = self.portfolio = self.meta = self.llm = None
+
+    def spec_record(self, spec: PortfolioSpec) -> dict:
+        """Everything needed to trade a portfolio later, independent of this run."""
+        return {
+            **spec.to_dict(),
+            "fitted_through": str(self.full_panel.dates[self.segments.validation.stop - 1]),
+            "backtest": dict(vars(self.cfg.backtest)),
+            "universe": dict(vars(self.cfg.universe)),
+        }
 
     def _snapshot(self, r: int, seconds: float) -> dict:
         cur = self.meta.cur
@@ -200,13 +234,28 @@ class Swarm:
         self.kb.save()
 
     # ------------------------------------------------------------------
-    def evaluate_holdout(self) -> dict:
-        """One-time evaluation on the untouched test segment (counted)."""
+    def evaluate_holdout(self, compare: dict[str, tuple[PortfolioSpec, int]] | None = None) -> dict:
+        """One-time evaluation on the untouched test segment (counted).
+
+        ``compare`` maps a name to ``(spec, first_row)``: other portfolios (e.g.
+        the live champion) scored on the test rows from ``first_row`` onward, so
+        a champion is only judged on data it had not seen when it was fitted.
+        """
         full = self.full_panel
         _, ectx, ev, bt = _eval_stack(full, self.cfg, self.cfg.cache_mb * 2**20)
         seg = self.segments
         keys = ("sharpe", "sharpe_gross", "ann_return", "ann_vol", "max_drawdown", "ic", "turnover", "n_days")
-        out: dict = {"factors": [], "portfolio": None, "segments": seg.as_dict(full.dates)}
+        out: dict = {"factors": [], "portfolio": None, "segments": seg.as_dict(full.dates), "compare": {}}
+        for name, (spec, first) in (compare or {}).items():
+            try:
+                run, _ = portfolio_run(ev, bt, spec)
+            except Exception as exc:  # e.g. a field disappeared from the data
+                out["compare"][name] = {"error": str(exc)}
+                continue
+            start = max(seg.test.start, int(first))
+            if seg.test.stop - start < 60:
+                start = seg.test.start
+            out["compare"][name] = {k: run.stats(slice(start, seg.test.stop))[k] for k in keys}
         for rec in self.kb.active_factors():
             run = bt.run(factor_signal(ev, rec.expr))
             out["factors"].append(

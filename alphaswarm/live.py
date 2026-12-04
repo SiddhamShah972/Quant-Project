@@ -11,6 +11,8 @@ decaying signals are caught early (alpha decays as it gets crowded).
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from .analytics.backtest import BacktestConfig, Backtester, smooth_weights
@@ -21,17 +23,15 @@ from .expr.evaluator import Evaluator
 from .expr.ops import EvalContext
 from .memory import KnowledgeBase
 
-__all__ = ["generate_targets", "factor_health", "LiveError"]
+__all__ = ["generate_targets", "factor_health", "build_stack", "spec_weights", "health_table", "LiveError"]
 
 
 class LiveError(RuntimeError):
     pass
 
 
-def _stack(kb: KnowledgeBase, panel: MarketPanel):
-    spec_d = kb.portfolio_spec
-    if not spec_d:
-        raise LiveError(f"no portfolio saved in {kb.dir}; run research first")
+def build_stack(spec_d: dict, panel: MarketPanel):
+    """Evaluation stack (universe, evaluator, backtester) for a saved portfolio spec."""
     spec = PortfolioSpec.from_dict(spec_d)
     ucfg = UniverseConfig(**spec_d.get("universe", {}))
     bcfg = BacktestConfig(**spec_d.get("backtest", {}))
@@ -43,6 +43,19 @@ def _stack(kb: KnowledgeBase, panel: MarketPanel):
     ev = Evaluator(panel.fields, ectx)
     bt = Backtester(panel.forward_returns(bcfg.delay), uni, ectx, bcfg)
     return spec, bcfg, uni, ev, bt
+
+
+def spec_weights(spec: PortfolioSpec, ev: Evaluator, bt: Backtester):
+    """Combined signal and (smoothed, gross-1) target weights for every date."""
+    sig = combine(ev, spec.factors, spec.weights)
+    w, _ = bt.weights(sig)
+    return sig, smooth_weights(w, spec.halflife)
+
+
+def _stack(kb: KnowledgeBase, panel: MarketPanel):
+    if not kb.portfolio_spec:
+        raise LiveError(f"no portfolio saved in {kb.dir}; run research first")
+    return build_stack(kb.portfolio_spec, panel)
 
 
 def _fields(expr: str) -> set[str]:
@@ -61,9 +74,7 @@ def generate_targets(state_dir, panel: MarketPanel, capital: float = 1_000_000.0
     kb = KnowledgeBase(state_dir)
     spec, bcfg, uni, ev, bt = _stack(kb, panel)
     t = panel.T - 1 if as_of is None else panel.date_index(as_of)
-    sig = combine(ev, spec.factors, spec.weights)
-    w, _ = bt.weights(sig)
-    w = smooth_weights(w, spec.halflife)
+    sig, w = spec_weights(spec, ev, bt)
     row, prev = w[t], (w[t - 1] if t > 0 else np.zeros_like(w[t]))
     if np.abs(row).sum() == 0:
         raise LiveError(
@@ -100,37 +111,67 @@ def generate_targets(state_dir, panel: MarketPanel, capital: float = 1_000_000.0
     return df.reset_index(drop=True)
 
 
-def factor_health(state_dir, panel: MarketPanel, window: int = 126):
-    """Recent vs. long-run performance of every active library factor."""
+def health_table(records, panel: MarketPanel, ev: Evaluator, bt: Backtester, window: int = 126,
+                 broken_sharpe: float = -1.0):
+    """Recent vs. long-run performance of factor records on ``panel``."""
     import pandas as pd
 
-    kb = KnowledgeBase(state_dir)
-    spec, bcfg, uni, ev, bt = _stack(kb, panel)
     rows = []
-    recent = slice(max(0, panel.T - window - 1 - bcfg.delay), panel.T)
-    for rec in kb.active_factors():
+    delay = bt.cfg.delay
+    recent = slice(max(0, panel.T - window - 1 - delay), panel.T)
+    for rec in records:
         try:
             run = bt.run(factor_signal(ev, rec.expr))
         except Exception as exc:
-            rows.append({"expr": rec.expr, "status": f"error: {exc}"})
+            rows.append({"key": rec.key, "expr": rec.expr, "status": "error", "error": str(exc)})
             continue
         net = run.pnl_net
         sr_all, sr_recent = sharpe(net), sharpe(net[recent])
         ic_recent = finite(run.ic[recent])
+        # Is performance significantly below what validation promised? Validated Sharpe
+        # ratios are optimistic, so the expectation is haircut by half. Two windows:
+        # the recent one (is it decaying now?) and everything since acceptance (all the
+        # genuinely out-of-sample evidence there is).
+        expected = 0.5 * max(float(rec.validation.get("sharpe") or 0.0), 0.0)
+
+        def z_score(x):
+            n = int(np.isfinite(x).sum())
+            sr = sharpe(x)
+            return ((sr - expected) / math.sqrt(252.0 / n), sr) if n >= 20 and np.isfinite(sr) else (0.0, sr)
+
+        z, _ = z_score(net[recent])
+        z_live, sr_live = 0.0, float("nan")
+        acc = getattr(rec, "accepted_through", None)
+        if acc:
+            start = int(np.searchsorted(panel.dates, np.datetime64(acc, "D"), side="right"))
+            if start < panel.T:
+                z_live, sr_live = z_score(net[start:])
         status = "ok"
-        if np.isfinite(sr_recent) and sr_recent < 0:
-            status = "decaying" if (rec.validation.get("sharpe") or 0) > 0 else "weak"
-        if np.isfinite(sr_recent) and np.isfinite(sr_all) and sr_recent < -1.0:
+        if z < -2.0 and sr_recent < 0:
+            status = "decaying"
+        if (z < -3.0 and sr_recent < broken_sharpe) or (z_live < -3.0 and sr_live < broken_sharpe):
             status = "broken"
         rows.append(
             {
+                "key": rec.key,
                 "expr": rec.expr,
                 "sharpe_full": sr_all,
-                f"sharpe_last_{window}d": sr_recent,
+                "sharpe_recent": sr_recent,
                 "validation_sharpe": rec.validation.get("sharpe"),
                 "ic_recent": float(ic_recent.mean()) if ic_recent.size else float("nan"),
-                "turnover": float(np.nanmean(run.turnover[recent])),
+                "turnover": float(np.nanmean(run.turnover[recent])) if np.isfinite(run.turnover[recent]).any() else float("nan"),
+                "z_vs_expected": z,
+                "sharpe_since_acceptance": sr_live,
+                "z_since_acceptance": z_live,
                 "status": status,
             }
         )
     return pd.DataFrame(rows)
+
+
+def factor_health(state_dir, panel: MarketPanel, window: int = 126):
+    """Recent vs. long-run performance of every active library factor."""
+    kb = KnowledgeBase(state_dir)
+    spec, bcfg, uni, ev, bt = _stack(kb, panel)
+    df = health_table(kb.active_factors(), panel, ev, bt, window)
+    return df.rename(columns={"sharpe_recent": f"sharpe_last_{window}d"}).drop(columns=["key"], errors="ignore")

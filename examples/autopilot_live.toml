@@ -1,0 +1,32 @@
+# Live operation on your own data. Your data pipeline refreshes prices.parquet
+# (long format: date, ticker, open, high, low, close, volume, ...) after each close;
+# cron then runs one cycle:
+#   alphaswarm autopilot --config examples/autopilot_live.toml --once
+# or run it as a service that wakes up every 24h:
+#   alphaswarm autopilot --config examples/autopilot_live.toml --interval 1440
+state_dir = "runs/live_us_equities"
+
+[data]
+source = "parquet"
+path = "data/prices.parquet"
+sector_map = "data/sectors.csv"
+
+[universe]
+min_price = 5.0
+min_dollar_volume = 5000000.0   # 20-day average traded value
+top_n = 1000                    # most liquid names each day
+min_history = 60
+
+[backtest]
+delay = 1
+cost_bps = 8.0
+neutralize = "sector"
+
+[autopilot]
+lookback_days = 2520            # research on the most recent ~10 years
+research_every = 5              # scheduled research every 5 trading days (adaptive back-off)
+research_rounds = 10
+bootstrap_rounds = 30
+target_library = 8
+max_drawdown = 0.08
+capital = 10000000.0

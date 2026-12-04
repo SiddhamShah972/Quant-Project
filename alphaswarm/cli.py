@@ -33,6 +33,19 @@ def _load_cfg(args) -> RunConfig:
         cfg.llm.enabled = True
     if getattr(args, "cost_bps", None) is not None:
         cfg.backtest.cost_bps = args.cost_bps
+    ap = cfg.autopilot
+    if getattr(args, "replay", False):
+        ap.replay = True
+    if getattr(args, "replay_start", None) is not None:
+        ap.replay_start_days = args.replay_start
+    if getattr(args, "replay_step", None) is not None:
+        ap.replay_step_days = args.replay_step
+    if getattr(args, "interval", None) is not None:
+        ap.interval_minutes = args.interval
+    if getattr(args, "lookback", None) is not None:
+        ap.lookback_days = args.lookback
+    if getattr(args, "capital", None) is not None and hasattr(ap, "capital"):
+        ap.capital = args.capital
     return cfg
 
 
@@ -150,6 +163,68 @@ def cmd_evaluate(args) -> int:
     return 0
 
 
+def _cycle_line(i: dict) -> None:
+    r, o = i.get("research"), i.get("orders")
+    if i["status"] != "ok":
+        print(f"cycle {i['cycle']:>4} | {i['status']}", flush=True)
+        return
+    rtxt = "-" if not r else ("FAILED" if r.get("error") else f"{'+'.join(r['triggers'])}: +{r['accepted']}")
+    lsr = i.get("live_sharpe")
+    print(
+        f"cycle {i['cycle']:>4} | {i.get('data_date')} | +{i.get('new_days', 0):>3}d | research {rtxt:<28} | "
+        f"{(i.get('deployment') or '-'):<8} v{i.get('version', 0):<3} | "
+        f"orders {('%d/%d' % (o['n_long'], o['n_short'])) if o else '-':>7} | "
+        f"live SR {('%.2f' % lsr) if lsr is not None and math.isfinite(lsr) else '-':>5} over {i.get('live_days', 0)}d | "
+        f"retired {i.get('retired', 0)} | {i['seconds']:.1f}s",
+        flush=True,
+    )
+
+
+def cmd_autopilot(args) -> int:
+    from .autopilot import Autopilot
+
+    cfg = _load_cfg(args)
+    cycles = 1 if args.once else args.cycles
+    pilot = Autopilot(cfg)
+    mode = "replay" if cfg.autopilot.replay else "live"
+    print(f"autopilot ({mode}) | state {cfg.state_dir} | starting at cycle {pilot.state['cycle']}", flush=True)
+    done = pilot.run(cycles=cycles, progress=None if args.quiet else _cycle_line)
+    print(f"\n{len(done)} cycle(s) completed. Report: {Path(cfg.state_dir) / 'autopilot_report.md'}")
+    return 0
+
+
+def cmd_status(args) -> int:
+    from .agents.operations import live_stats, read_track_record
+
+    sd = Path(args.state)
+    path = sd / "autopilot_state.json"
+    if not path.exists():
+        print(f"no autopilot state in {sd}")
+        return 1
+    st = json.loads(path.read_text())
+    champ = st["champions"][-1] if st["champions"] else None
+    live = live_stats(read_track_record(sd))
+    print(f"cycles completed : {st['cycle']}   data through: {st.get('last_data_date')}")
+    if champ and champ.get("spec"):
+        print(f"portfolio        : v{champ['version']} deployed {champ['deployed_at']} - {champ['reason']}")
+        for f, w in zip(champ["spec"]["factors"], champ["spec"]["weights"]):
+            print(f"    {w:6.3f}  {f}")
+    else:
+        print("portfolio        : flat (none deployed)")
+    print(f"risk scale       : {st['risk']['scale']}")
+    r = st["research"]
+    print(f"research         : {r['runs']} runs, every {r['every']} cycles, last at cycle {r['last_cycle']}")
+    if live.get("days"):
+        print(f"live paper record: {live['days']} days | Sharpe {live['sharpe']:.2f} | total {live['total_return']:.2%} "
+              f"| max DD {live['max_drawdown']:.2%} | current DD {live['current_drawdown']:.2%}")
+    orders = sd / "outbox" / "latest_orders.json"
+    if orders.exists():
+        o = json.loads(orders.read_text())
+        print(f"latest orders    : {o['as_of']} (execute {o['execute']}) {o['n_long']} long / {o['n_short']} short, "
+              f"gross {o['gross']:.2f}, file outbox/{o['file']}")
+    return 0
+
+
 def cmd_init_config(args) -> int:
     print(_to_toml(RunConfig().to_dict()))
     return 0
@@ -233,6 +308,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all-segments", action="store_true")
     p.set_defaults(fn=cmd_evaluate)
 
+    p = sub.add_parser("autopilot", help="closed loop: ingest -> monitor -> research -> deploy -> trade -> learn")
+    data_args(p)
+    p.add_argument("--state", help="state directory")
+    p.add_argument("--cycles", type=int, help="cycles to run (default: config; replay runs to the end)")
+    p.add_argument("--once", action="store_true", help="run a single cycle (for cron)")
+    p.add_argument("--interval", type=float, help="minutes between cycles in live mode (service mode)")
+    p.add_argument("--replay", action="store_true", help="walk-forward simulation over historical data")
+    p.add_argument("--replay-start", type=int, help="days revealed before the first cycle")
+    p.add_argument("--replay-step", type=int, help="days revealed per cycle")
+    p.add_argument("--lookback", type=int, help="rolling research window in days (0 = all)")
+    p.add_argument("--capital", type=float, help="capital for order sizing")
+    p.add_argument("--seed", type=int)
+    p.add_argument("--llm", action="store_true", help="enable the Claude research agent")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(fn=cmd_autopilot)
+
+    p = sub.add_parser("status", help="summary of an autopilot state directory")
+    p.add_argument("--state", required=True)
+    p.set_defaults(fn=cmd_status)
+
     p = sub.add_parser("init-config", help="print a default TOML config")
     p.set_defaults(fn=cmd_init_config)
     return ap
@@ -246,6 +341,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         return args.fn(args)
+    except KeyboardInterrupt:
+        print("interrupted: state was saved after the last completed cycle", file=sys.stderr)
+        return 130
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1

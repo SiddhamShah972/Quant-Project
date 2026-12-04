@@ -181,11 +181,21 @@ class MetaAgent(Agent):
     def state(self) -> dict:
         return {"policy": self.ctx.policy.as_dict(), "origin_stats": self.origin_stats}
 
-    def load_state(self, state: dict) -> None:
+    def load_state(self, state: dict, memory: float = 0.5) -> None:
+        """Restore the learned policy, blended ``memory`` : ``1 - memory`` with the configured defaults.
+
+        Conditions change (new data, a different library), so past adjustments are
+        trusted only partially; without this, tightening could only ever ratchet up.
+        """
         if "policy" in state:
-            keep_batch = self.ctx.policy.batch_size
-            self.ctx.policy.update(state["policy"])
-            self.ctx.policy.batch_size = keep_batch  # batch size is a user choice, not learned
+            learned = state["policy"]
+            blended = {}
+            for k in ("complexity_penalty", "novelty_penalty", "submit_threshold", "immigrant_frac", "llm_share"):
+                if k in learned and learned[k] is not None:
+                    blended[k] = memory * float(learned[k]) + (1 - memory) * float(self.base[k])
+            if learned.get("max_depth") is not None:
+                blended["max_depth"] = int(round(memory * learned["max_depth"] + (1 - memory) * self.base["max_depth"]))
+            self.ctx.policy.update(blended)
         for k, v in state.get("origin_stats", {}).items():
             if k in self.origin_stats and len(v) == 2:
                 self.origin_stats[k] = [float(v[0]), float(v[1])]

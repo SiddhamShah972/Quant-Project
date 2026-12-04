@@ -80,6 +80,7 @@ class FactorRecord:
     dsr: float
     accepted_at: str = field(default_factory=lambda: time.strftime("%Y-%m-%dT%H:%M:%S"))
     rationale: str = ""
+    accepted_through: str | None = None  # last data date used to accept it; later data is out-of-sample
     status: str = "active"  # active | retired
     retired_reason: str = ""
 
@@ -98,7 +99,8 @@ class KnowledgeBase:
         self.dir.mkdir(parents=True, exist_ok=True)
         self.library: dict[str, FactorRecord] = {}
         self.ledger: dict[str, dict] = {}
-        self.validation_srs: list[float] = []  # per-period Sharpe of every validation trial
+        # every validation trial: per-period Sharpe + the validation window it was tested on
+        self.validation_trials: list[dict] = []
         self.validation_avg_corr: float = 0.0
         self.agent_state: dict[str, dict] = {}
         self.meta: dict = {"runs": [], "holdout_views": 0, "fingerprint": None}
@@ -142,7 +144,9 @@ class KnowledgeBase:
             self.meta.update(json.loads(p["meta"].read_text()))
         if p["validation"].exists():
             v = json.loads(p["validation"].read_text())
-            self.validation_srs = [float(x) for x in v.get("srs", []) if x is not None]
+            self.validation_trials = [t for t in v.get("trials", []) if t.get("sr") is not None]
+            self.validation_trials += [{"sr": float(x), "start": None, "end": None} for x in v.get("srs", [])
+                                       if x is not None]  # older format
             self.validation_avg_corr = float(v.get("avg_corr", 0.0))
         if p["portfolio"].exists():
             self.portfolio_spec = json.loads(p["portfolio"].read_text())
@@ -153,10 +157,12 @@ class KnowledgeBase:
         atomic_write_json(p["state"], _clean_floats(self.agent_state))
         atomic_write_json(p["meta"], _clean_floats(self.meta))
         atomic_write_json(
-            p["validation"], {"srs": _clean_floats(self.validation_srs), "avg_corr": self.validation_avg_corr}
+            p["validation"], {"trials": _clean_floats(self.validation_trials), "avg_corr": self.validation_avg_corr}
         )
         if self.portfolio_spec is not None:
             atomic_write_json(p["portfolio"], _clean_floats(self.portfolio_spec))
+        elif p["portfolio"].exists():
+            p["portfolio"].unlink()  # book halted: never leave a stale portfolio behind
         if self._new_trials:
             with open(p["ledger"], "a", encoding="utf-8") as fh:
                 for rec in self._new_trials:
@@ -174,10 +180,26 @@ class KnowledgeBase:
         self.ledger[rec["key"]] = {**self.ledger.get(rec["key"], {}), **rec}
         self._new_trials.append(rec)
 
-    def record_validation(self, key: str, verdict: str, reasons: list[str], val_sr_per_period: float) -> None:
+    def record_validation(self, key: str, verdict: str, reasons: list[str], val_sr_per_period: float,
+                          start: str | None = None, end: str | None = None) -> None:
         if np.isfinite(val_sr_per_period):
-            self.validation_srs.append(float(val_sr_per_period))
+            self.validation_trials.append({"sr": float(val_sr_per_period), "start": start, "end": end})
         self.record_trial({"key": key, "submitted": True, "verdict": verdict, "reasons": reasons})
+
+    def overlapping_trials(self, start: str | None) -> list[dict]:
+        """Validation trials whose window overlaps one starting at ``start``.
+
+        Multiple-testing penalties apply to tests run on the *same* data. When the
+        validation window rolls forward onto new data, trials run on windows that
+        ended before it began no longer inflate the bar.
+        """
+        if start is None:
+            return list(self.validation_trials)
+        return [t for t in self.validation_trials if t.get("end") is None or t["end"] >= start]
+
+    @property
+    def validation_srs(self) -> list[float]:
+        return [t["sr"] for t in self.validation_trials]
 
     @property
     def n_trials(self) -> int:
@@ -185,7 +207,7 @@ class KnowledgeBase:
 
     @property
     def n_validation_trials(self) -> int:
-        return len(self.validation_srs)
+        return len(self.validation_trials)
 
     # ---- library -------------------------------------------------------------
     def active_factors(self) -> list[FactorRecord]:

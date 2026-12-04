@@ -43,6 +43,8 @@ class ResearchAgent(Agent):
         self.bandit = {op: [1.0, 1.0] for op in MUTATION_OPERATORS}
         self.lineage: dict[str, str] = {}  # key -> operator that produced it
         self.submitted: set[str] = set()
+        self.penalized: set[str] = set()  # live-retired factors already learned from
+        self.seeds: list[str] = []  # best hypotheses of earlier runs, re-scored on today's data
         self.submitted_this_round = 0
         self.history: list[dict] = []
         self.subscribe(Topics.ROUND_START, self.on_round_start)
@@ -134,7 +136,13 @@ class ResearchAgent(Agent):
         self.submitted_this_round = 0
         pol = self.ctx.policy
         n = max(4, int(round(pol.batch_size * (1.0 - pol.llm_share))))
-        cands = self.propose(n)
+        cands = []
+        if self.seeds:  # research is cumulative: resume from where the last run left off
+            retired = {r.expr for r in self.ctx.kb.library.values() if r.status == "retired"}
+            cands = [{"expr": e, "origin": "seed", "operator": "seed", "force": True}
+                     for e in self.seeds if e not in retired]
+            self.seeds = []
+        cands += self.propose(n)
         if cands:
             self.publish(Topics.HYPOTHESIS_PROPOSED, {"candidates": cands})
 
@@ -222,9 +230,12 @@ class ResearchAgent(Agent):
         store = self.ctx.store
         lib = [store.train_pnl(r.key) for r in self.ctx.kb.active_factors() if r.key in store]
         chosen, pnls = [], []
+        in_library = {r.key for r in self.ctx.kb.active_factors()}
         for ind in sorted(self.population.values(), key=lambda d: d["fitness"], reverse=True):
             if self.submitted_this_round + len(chosen) >= limit:
                 break
+            if ind["key"] in in_library:
+                continue
             if ind["fitness"] < pol.submit_threshold:
                 break
             if ind["key"] in self.submitted or ind["key"] not in store:
@@ -283,9 +294,30 @@ class ResearchAgent(Agent):
         if "max_depth" in changes:
             self.grammar.limits.max_depth = int(changes["max_depth"])
 
+    def learn_from_retirements(self, kb) -> int:
+        """Down-weight the primitives of factors that later failed in live monitoring.
+
+        This closes the loop from production back to research: ideas that decay
+        out of sample make similar ideas less likely to be proposed again.
+        """
+        n = 0
+        for rec in kb.library.values():
+            if rec.status != "retired" or rec.key in self.penalized or "live" not in rec.retired_reason:
+                continue
+            try:
+                node = parse(rec.expr, self.ctx.panel.fields)
+            except Exception:
+                continue
+            self.grammar.reinforce(node, -1.0)
+            self.penalized.add(rec.key)
+            n += 1
+        return n
+
     # ------------------------------------------------------------------
     def state(self) -> dict:
-        return {"grammar": self.grammar.state(), "bandit": self.bandit}
+        top = sorted(self.population.values(), key=lambda d: d["fitness"], reverse=True)[:40]
+        return {"grammar": self.grammar.state(), "bandit": self.bandit, "penalized": sorted(self.penalized),
+                "seeds": [d["expr"] for d in top] or self.seeds}
 
     def load_state(self, state: dict) -> None:
         if "grammar" in state:
@@ -293,6 +325,8 @@ class ResearchAgent(Agent):
         for op, ab in state.get("bandit", {}).items():
             if op in self.bandit and len(ab) == 2:
                 self.bandit[op] = [float(ab[0]), float(ab[1])]
+        self.penalized = set(state.get("penalized", []))
+        self.seeds = [e for e in state.get("seeds", []) if isinstance(e, str)]
 
     def operator_summary(self) -> dict:
         return {op: round(a / (a + b), 3) for op, (a, b) in self.bandit.items()}

@@ -107,11 +107,14 @@ class CriticAgent(Agent):
         sr_pp = float(vf.mean() / vf.std(ddof=1)) if vf.size > 20 and vf.std(ddof=1) > 0 else float("nan")
         if count_trial:
             self._update_effective_corr(val_net)
-        n_trials = kb.n_validation_trials + (1 if count_trial else 0)
+        dates = self.ctx.panel.dates
+        val_start, val_end = str(dates[va.start]), str(dates[min(va.stop, len(dates)) - 1])
+        prior = kb.overlapping_trials(val_start)
+        n_trials = len(prior) + (1 if count_trial else 0)
         n_eff = effective_trials(n_trials, kb.validation_avg_corr)
         var_null = 1.0 / max(n_val, 1)
         if cfg.dsr_variance == "empirical":
-            srs = kb.validation_srs + ([sr_pp] if count_trial and np.isfinite(sr_pp) else [])
+            srs = [t["sr"] for t in prior] + ([sr_pp] if count_trial and np.isfinite(sr_pp) else [])
             var_sr = max(float(np.var(srs, ddof=1)) if len(srs) > 2 else 0.0, var_null)
         else:
             var_sr = var_null
@@ -152,6 +155,7 @@ class CriticAgent(Agent):
             "validation": {**run.stats(va), "sharpe_gross": sr_val_gross},
             "cost_drag": drag,
             "positive_quarter_frac": pos_frac,
+            "validation_window": (val_start, val_end),
         }
 
     # ------------------------------------------------------------------
@@ -164,7 +168,7 @@ class CriticAgent(Agent):
             res = self.assess(key)
             kb = self.ctx.kb
             verdict = "accepted" if res["accepted"] else "rejected"
-            kb.record_validation(key, verdict, res["reasons"], res["sr_per_period"])
+            kb.record_validation(key, verdict, res["reasons"], res["sr_per_period"], *res["validation_window"])
             summary = {
                 "key": key,
                 "expr": cand["expr"],
@@ -194,6 +198,7 @@ class CriticAgent(Agent):
                     expr=cand["expr"], key=key, origin=cand.get("origin", "?"), operator=cand.get("operator", "?"),
                     round=self.ctx.round, run_id=self.ctx.run_id, train=res["train"],
                     validation=res["validation"], dsr=res["dsr"], rationale=cand.get("rationale", ""),
+                    accepted_through=res["validation_window"][1],
                 )
                 kb.add_factor(rec)
                 self.ctx.store.protect(key)
@@ -230,7 +235,9 @@ class CriticAgent(Agent):
                 retired.append(rec.expr)
                 continue
             res = self.assess(key, count_trial=False)
-            hard = [r for r in res["reasons"] if r in ("weak_oos", "sign_flip", "insufficient_data", "decay")]
+            # hysteresis: entry needs the full bar, staying only needs the edge not to have reversed;
+            # gradual decay is the live monitor's job (statistical test over recent data)
+            hard = [r for r in res["reasons"] if r in ("sign_flip", "insufficient_data")]
             if hard:
                 kb.retire(key, "failed revalidation: " + ",".join(hard))
                 ctx.store.unprotect(key)

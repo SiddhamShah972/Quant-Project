@@ -1,67 +1,97 @@
 # AlphaSwarm
 
-**A self-improving multi-agent system for systematic equity alpha research, with false-discovery control built in.**
+**An autonomous, self-improving multi-agent system for systematic equity alpha. It runs research, deployment, trading and monitoring as one closed loop, with false-discovery control built in.**
 
-Quant teams spend most of their research time on one loop: come up with a signal idea, backtest it, check whether it is real, and combine the survivors into a book. The loop is slow, and its most expensive failure is quiet: *backtest overfitting*. Search through enough ideas and some will look great by pure luck. They then lose money live.
+Quant teams run the same loop again and again:
 
-AlphaSwarm automates that loop with a team of cooperating agents and puts the statistical safeguards inside the loop itself, so research throughput goes up without the false-discovery rate going up with it.
+1. come up with signal ideas;
+2. backtest them;
+3. decide which are real;
+4. build a book;
+5. trade it;
+6. watch for decay;
+7. go back to research.
 
-* On a synthetic market with **planted** alphas it finds them, and its portfolio holds up on data it never saw.
-* On a market of **pure noise** it accepts **nothing**, even after testing hundreds of hypotheses (see [Validation](#validation)).
+Each hand-off is manual and slow. The most expensive failure is quiet: *backtest overfitting*. Search enough ideas and some will look great by luck, then lose money live.
+
+AlphaSwarm automates the whole cycle with eleven cooperating agents and puts the statistical safeguards inside the loop:
+
+* **Research swarm.** Generates and evolves hypotheses, tests them out-of-sample with multiple-testing control, and combines the survivors into a portfolio.
+* **Autopilot.** Ingests new data every cycle and retires factors that decay in live trading. It decides on its own when to research, deploys a new portfolio only if it beats the incumbent, writes orders, paper-trades them, and feeds what it learns back into research.
+
+On synthetic markets with planted alphas the loop finds them and trades them profitably, entirely on data it had never seen. On pure noise it **never deploys anything** (see [Validation](#validation)).
 
 ---
 
-## How it works
+## The closed loop
 
 ```mermaid
 flowchart LR
-    O[Orchestrator] -- round.start --> R[Research agent<br/>genetic search]
-    O -- round.start --> L[LLM research agent<br/>Claude, optional]
-    R -- hypothesis.proposed --> E[Evaluation agent]
-    L -- hypothesis.proposed --> E
-    E -- "evaluation.completed<br/>(training stats only)" --> R
-    R -- validation.requested --> C[Critic agent<br/>risk and statistics]
-    C -- "factor.accepted / factor.rejected + reasons" --> R
-    C -- library.updated --> P[Portfolio agent]
-    P -- portfolio.updated --> M
-    M[Meta agent<br/>watches every message] -- meta.policy --> R
-    E & C & P & R -. read/write .- KB[(Knowledge base<br/>library, trial ledger,<br/>learned policy)]
+    subgraph cycle["One autopilot cycle (pipeline bus)"]
+      D[Data agent<br/>ingest, sanity-check] -- data.updated --> M[Monitor agent<br/>factor health, live risk]
+      M -- monitor.report --> RD[Research director<br/>research now?]
+      RD -- research.completed / skipped --> DP[Deployment agent<br/>champion vs challenger]
+      DP -- deployment.ready --> X[Execution agent<br/>orders, paper P&L]
+    end
+    RD == runs ==> S[[Research swarm]]
+    X -- track record --> M
+    M -- retired factors --> S
+    S -- learned priors, seeds, policy --> KB[(Knowledge base)]
+    KB --> S
 ```
 
-All agents talk only through a publish/subscribe **message bus**. Every message is written to a strict-JSON audit log (`messages.jsonl`), so any decision can be traced and replayed.
+| Stage | What happens automatically |
+|---|---|
+| **Ingest** | Load the latest data: a CSV/Parquet file your pipeline refreshes, Yahoo, or a *replay* that reveals history day by day. A half-delivered latest bar is dropped rather than traded, and stale data skips the cycle. |
+| **Monitor** | Every library factor is tested statistically: is its performance over the recent window, and over the whole period since it was accepted, *significantly* below a haircut of its validated Sharpe? Broken factors are retired immediately; decaying ones after a patience period. Drawdowns in the paper book trigger de-risking (half exposure) until they recover. |
+| **Decide** | Research runs when it is needed: bootstrap, a factor retired, a risk breach, a thin library, or on an adaptive schedule that backs off when research keeps finding nothing. |
+| **Research** | The research swarm (below) runs on a rolling window. It resumes from the best hypotheses of earlier runs and learns from retirements: building blocks of factors that failed live are down-weighted. |
+| **Deploy** | Champion/challenger: the new portfolio replaces the live one only if its holdout Sharpe clears a minimum and is not worse than the champion's. The champion is scored only on data after it was deployed. A champion that lost factors is pruned; if nothing is left, the book goes flat. |
+| **Trade** | Target weights, dollar values and share counts go to `outbox/latest_targets.csv` with a JSON manifest. Each position is valued on later prices only, building a **fully out-of-sample paper track record** (`track_record.csv`). |
+| **Learn** | The track record drives risk control and research triggers. Research outcomes drive the research cadence. Everything persists, so every cycle starts from what the previous ones learned. |
+
+## The research swarm
+
+```mermaid
+flowchart LR
+    O[Round] --> R[Research agent<br/>genetic search]
+    O --> L[LLM research agent<br/>Claude, optional]
+    R & L -- hypothesis.proposed --> E[Evaluation agent]
+    E -- "evaluation.completed<br/>(training stats only)" --> R
+    R -- validation.requested --> C[Critic agent]
+    C -- "accepted / rejected + reasons" --> R
+    C -- library.updated --> P[Portfolio agent]
+    M[Meta agent<br/>watches every message] -- meta.policy --> R
+```
 
 | Agent | Role | Learns / adapts |
 |---|---|---|
-| **Research** | Evolves factor expressions (mutation, crossover, wrapping, combination with library factors) | Thompson-sampling bandit over its search operators; priors over operators, fields and windows; reacts to critic reasons (e.g. `cost_drag` leads to more smoothing and longer windows) |
-| **LLM research** *(optional)* | Asks Claude for economically motivated factors, given the grammar, the library, recent rejections and its own past syntax errors | Self-corrects from parse and unit errors; its share of the proposal budget follows its measured hit rate |
-| **Evaluation** | Vectorised backtest of every hypothesis on the **training** period: net Sharpe after costs, IC, turnover, novelty vs. the library | Fitness uses the meta agent's current complexity and novelty penalties |
-| **Critic** | The only agent that sees **validation** data. Accepts or rejects with machine-readable reasons | Its bar rises automatically with the number of validation trials (Deflated Sharpe Ratio) |
-| **Portfolio** | Combines the library (equal / ICIR / shrunk mean-variance) with turnover smoothing; picks the configuration on validation | Refits whenever the library changes |
-| **Meta** | Watches all traffic and re-tunes the swarm with a logged rationale: explore on stagnation, simplify on overfitting, push novelty on redundancy | Policy persists across runs |
+| **Research** | Evolves factor expressions (mutation, crossover, wrapping, combination with library factors) | Thompson-sampling bandit over its operators; priors over operators, fields and windows; reacts to critic reasons (e.g. `cost_drag` leads to more smoothing); carries its best hypotheses into the next run |
+| **LLM research** *(optional)* | Proposes economically motivated factors given the grammar, the library, recent rejections and its own syntax errors | Self-corrects; its budget follows its measured hit rate |
+| **Evaluation** | Vectorised backtest on the **training** period: net Sharpe after costs, IC, turnover, novelty | Fitness uses the meta agent's current penalties |
+| **Critic** | The only agent that sees **validation** data; accepts or rejects with machine-readable reasons | Its bar rises with the number of trials run on the same validation data (Deflated Sharpe Ratio) |
+| **Portfolio** | Combines the library (equal / ICIR / shrunk mean-variance) with turnover smoothing | Refits whenever the library changes |
+| **Meta** | Watches all traffic and re-tunes the search with a logged rationale: explore on stagnation, simplify on overfitting, push novelty on redundancy | Policy persists, reverting halfway to the defaults each run so it never only ratchets one way |
 
-### Self-improvement, concretely
-
-1. **Within a run.** Operators that produce better children get chosen more often (discounted Beta-Bernoulli bandit). Primitives found in strong factors are up-weighted, and those in rejected factors are down-weighted. The meta agent changes search pressure from what the critic reports.
-2. **Across runs.** The knowledge base keeps the factor library, every hypothesis ever tested, validation statistics and all learned agent state. A second run on the same state directory starts with the learned priors and policy, never re-tests an old idea, and re-validates the library against the current data. Factors that no longer hold are retired.
-3. **Library curation.** A new factor that is highly correlated with an existing one replaces it only if it is clearly better on validation. Otherwise it is rejected as `redundant`.
+All agents communicate only through publish/subscribe message buses. Every message is written to a strict-JSON audit log: `pipeline.jsonl` for the loop and `messages.jsonl` for research.
 
 ---
 
-## Reliability: why the numbers can be trusted
+## Reliability
 
 | Safeguard | What it prevents |
 |---|---|
-| **Three-way time split with embargo.** The test segment is *physically removed* from the data the swarm sees, and is evaluated once at the end. | Tuning on the test set |
-| **Information barrier.** Research agents only receive training statistics. Validation results stay in a sealed store that only the critic reads (enforced by tests). | The search silently optimising on validation |
-| **Deflated Sharpe Ratio** with the number of *effective* trials across **all runs** (trial ledger) | "Best of N" luck passing as skill |
-| **Validation rationing.** At most a few submissions per round, and redundant candidates are filtered out before they spend a trial. | Burning statistical power |
-| Overfit diagnostics: sign flip, decay vs. training, unstable P&L, cost drag | Fragile or untradable signals |
-| **No-lookahead property test.** 150 random expressions are recomputed with the future replaced by garbage, and the past must be bit-for-bit identical. | Look-ahead bias |
-| Point-in-time universe (price, liquidity and history filters use data up to *t* only) | Survivorship and liquidity bias inside the backtest |
-| Execution delay (default: trade at the next close) and transaction costs on every unit traded | Untradable paper alpha |
-| Holdout-view counter, with a warning in the report when the test set has been looked at more than once | Quiet repeated peeking |
-| Crash-safe state (atomic writes, tolerant ledger reader), fault-isolated agents (a failing agent publishes `agent.error` and the swarm continues), message-storm guard | Lost work, cascading failures |
-| Strict config validation (unknown keys are errors), deterministic runs for a given seed | Silent misconfiguration, irreproducible results |
+| Three-way time split with embargo. The research holdout is *physically removed* from the data the swarm sees. | Tuning on the test set |
+| Information barrier: research agents only ever receive training statistics (enforced by tests) | The search optimising on validation |
+| Deflated Sharpe Ratio over the *effective* number of trials run on overlapping validation data, across runs | "Best of N" luck passing as skill, without the bar rising forever as data rolls forward |
+| No-lookahead property test: 150 random expressions recomputed with the future replaced by garbage, past bit-for-bit identical | Look-ahead bias |
+| Paper P&L checked against an independent recomputation; positions valued on later data only, never backfilled | A flattering or leaky track record |
+| Champion/challenger deployment; pruning; go flat when nothing valid remains | Deploying a worse model, trading dead factors |
+| Statistical retirement (z-tests vs. expectation) with hysteresis (entry bar ≫ exit bar) | Churning good factors on noise, or keeping broken ones |
+| Point-in-time universe, execution delay, transaction costs on every unit traded | Untradable paper alpha |
+| Incomplete-bar guard, stale-data guard, research failures isolated (trading continues), agent failures isolated by the bus | One bad input or bug halting the system |
+| Exclusive lock per state directory; atomic state writes; resume from the last completed cycle | Two processes trading one book, corrupted state, lost work |
+| Strict config validation, deterministic runs per seed, holdout-view counter | Silent misconfiguration, irreproducibility, quiet peeking |
 
 ---
 
@@ -69,25 +99,41 @@ All agents talk only through a publish/subscribe **message bus**. Every message 
 
 ```bash
 pip install -e ".[dev]"          # numpy + pandas; extras: [llm] [yahoo] [parquet]
-pytest                           # 59 tests, ~25 s
+pytest                           # 72 tests, ~45 s
 
-# 1) Demo on a synthetic market with planted alphas
-alphaswarm run --state runs/demo --rounds 25
-#    then open runs/demo/report.md
+# Walk-forward simulation of the whole autonomous system on a synthetic market
+alphaswarm autopilot --config examples/autopilot_replay.toml
+alphaswarm status --state runs/autopilot_replay     # then open runs/autopilot_replay/autopilot_report.md
 
-# 2) Your data (CSV or Parquet, long format, see below)
-alphaswarm run --data prices.parquet --sectors sectors.csv --state runs/us_equities --rounds 40
-
-# 3) Daily production use
-alphaswarm health  --data prices.parquet --state runs/us_equities        # exit code 2 if a factor broke
-alphaswarm signals --data prices.parquet --state runs/us_equities \
-                   --capital 10000000 --out targets.csv                  # target weights, $ and shares
-
-# Utilities
-alphaswarm library  --state runs/us_equities
-alphaswarm evaluate --data prices.parquet "cs_rank(neg(ts_sum(returns, 5)))"
-alphaswarm init-config > my_config.toml && alphaswarm run --config my_config.toml
+# Live on your data: one cycle per day from cron, after your prices land
+alphaswarm autopilot --config examples/autopilot_live.toml --once
+#   ...or as a service that wakes up every 24 h
+alphaswarm autopilot --config examples/autopilot_live.toml --interval 1440
+#   ...or simulate it walk-forward on your own history first
+alphaswarm autopilot --config examples/autopilot_live.toml --replay --replay-start 1500 --replay-step 5
 ```
+
+Individual stages can also be run by hand:
+
+```bash
+alphaswarm run      --data prices.parquet --state runs/us --rounds 40   # one research campaign + report
+alphaswarm signals  --data prices.parquet --state runs/us --out targets.csv
+alphaswarm health   --data prices.parquet --state runs/us              # exit code 2 if a factor broke
+alphaswarm library  --state runs/us
+alphaswarm evaluate --data prices.parquet "cs_rank(neg(ts_sum(returns, 5)))"
+alphaswarm init-config > my_config.toml
+```
+
+### What the autopilot writes (state directory)
+
+| File | Contents |
+|---|---|
+| `outbox/latest_targets.csv`, `outbox/latest_orders.json` | Today's target weights, dollars, shares and trades vs. held positions, plus a manifest for your OMS (execute at the next close) |
+| `track_record.csv` | Daily out-of-sample paper P&L: gross, costs, net, turnover, portfolio version, risk scale |
+| `autopilot_report.md` | Track record, portfolio in force, deployments, research runs, retirements, recent cycles |
+| `research/cycle_*/report.md` | Full report of each research run |
+| `library.json`, `ledger.jsonl`, `agent_state.json`, `autopilot_state.json` | Knowledge base and loop state (resumable) |
+| `pipeline.jsonl`, `messages.jsonl` | Audit trails of every agent message |
 
 ### Data format
 
@@ -96,25 +142,18 @@ One row per `(date, ticker)`. Column names are case-insensitive, and common alia
 | Column | Required | Notes |
 |---|---|---|
 | `date`, `ticker` | yes | |
-| `close` | yes | Must be split- and dividend-adjusted, or supply `adj_close` and OHLC/volume are adjusted for you |
+| `close` | yes | Split- and dividend-adjusted, or supply `adj_close` and OHLC/volume are adjusted for you |
 | `open, high, low, volume, vwap` | no | Volume enables liquidity filters |
-| `sector` | no | Enables sector-neutral portfolios (or pass `--sectors map.csv`) |
-| *anything numeric* | no | Becomes a field the agents can use (fundamentals, estimates, sentiment). It **must be point-in-time** (stamped when it became known). |
+| `sector` | no | Enables sector-neutral books (or `--sectors map.csv`) |
+| *anything numeric* | no | Becomes a field the agents can use (fundamentals, estimates, sentiment). It **must be point-in-time**. |
 
-Loading cleans the data and records a quality report: duplicates, non-positive prices, inconsistent OHLC, extreme returns and unparseable dates. `load_yfinance()` is available for quick experiments (`pip install yfinance`), but Yahoo data is survivorship-biased. Use vendor data for real decisions.
-
-### Production workflow
-
-```text
-nightly   update data -> alphaswarm health (alert on exit 2) -> alphaswarm signals -> OMS / risk checks
-weekly    alphaswarm run --state <same dir>   # library re-validated, learned policy reused, trials counted honestly
-```
+Loading cleans the data and records a quality report: duplicates, non-positive prices, inconsistent OHLC, extreme returns. `load_yfinance()` is there for quick experiments, but Yahoo data is survivorship-biased. Use vendor data for real decisions.
 
 ---
 
 ## The factor language
 
-Expressions are small trees, e.g. `neg(ts_decay(returns, 5))`. A higher value means buy, but the direction is learned, so a factor and its negation are the same hypothesis.
+Expressions are small trees, e.g. `neg(ts_decay(returns, 5))`. A higher value means buy, but direction is learned, so a factor and its negation are the same hypothesis.
 
 | Kind | Operators |
 |---|---|
@@ -124,23 +163,38 @@ Expressions are small trees, e.g. `neg(ts_decay(returns, 5))`. A higher value me
 
 Before anything is computed, the engine applies:
 
-* **Unit checking**, so it never adds a price to a volume.
-* **Canonicalisation**: `cs_rank(slog(x))` becomes `cs_rank(x)`, `neg` is pulled outward, commutative arguments are sorted, and so on.
-* **Ledger lookup**, so duplicates cost nothing.
+* **Unit checks**, so it never adds a price to a volume.
+* **Canonicalisation**, so trivial variants are recognised as the same hypothesis.
+* **Ledger lookup**, so no idea is paid for twice.
 
-All operators are vectorised O(T·N) or O(T·N·log d), NaN-aware and verified against pandas reference implementations. Sub-expressions are cached (LRU, byte budget).
+Operators are vectorised (O(T·N), or O(T·N·log d) for windowed min/max), NaN-aware and verified against pandas. Sub-expressions are cached.
 
 ---
 
 ## Validation
 
-Measured on this repository's synthetic markets (300 stocks, 2,000 days, 5 bps costs, one-day execution delay, sector-neutral). The test segment was never seen during research.
+All results below come from synthetic markets in this repository: 300 stocks, 5 bps costs, trade at the next close, sector-neutral.
 
-**Planted alphas.** Out of four planted signals, the swarm recovered the 5-day reversal (rank correlation about 0.9 with the true signal) and a low-volatility proxy, and built a portfolio whose holdout Sharpe stays close to its validation Sharpe. The two it missed, the high-turnover volume signal and the weak momentum signal, are too weak after costs and multiple-testing deflation. Exact numbers from your own run are in `runs/demo/report.md`.
+**Autonomous walk-forward** (`examples/autopilot_replay.toml`). The autopilot started with 5 years of history and then received 10 new days per cycle for 5 more years. It researched, deployed, retired and traded with no human input. Over 126 cycles (1,249 trading days):
 
-**Pure noise (`alpha_scale = 0`).** The swarm tested about 720 hypotheses and sent the 9 best on training data to the critic. All 9 failed out of sample and **0 were accepted**. The integration tests repeat this check on every `pytest` run.
+* The library grew from 1 to 14 factors.
+* The autopilot ran 21 research campaigns. Its cadence backed off from every 5 to every 20 cycles when nothing new turned up.
+* It deployed 16 portfolio versions and kept the champion whenever the challenger was worse.
+* It retired 1 factor for live decay. That triggered research, and a replacement portfolio was deployed in the same cycle.
 
-Throughput is about 15 hypotheses per second on a 2,000 × 300 panel on a 4-vCPU machine, single-threaded. Cost grows linearly with dates × assets.
+| Out-of-sample paper record | Net Sharpe | Ann. return | Ann. vol | Max DD | Hit rate | Costs paid |
+|---|---|---|---|---|---|---|
+| 2020-10 → 2025-07 (1,249 days) | **4.00** | 13.8% | 3.4% | −1.9% | 60% | 12.5% |
+
+These figures come from a synthetic market with planted signals. They show that the machinery works end to end without leaking information. They are not a forecast for real markets, where signals are far weaker; run the same replay on your own history (`--replay`) to see what it does there.
+
+**Pure noise** (`alpha_scale = 0`). Over a 51-cycle, 5-year walk-forward replay, the autopilot ran 23 research campaigns, tested 9,408 distinct hypotheses and sent the 113 strongest to validation. It accepted **none** and **never deployed a portfolio**. That run was killed by the OS mid-way and resumed from its saved state without losing anything. Single 25-round campaigns (1,200 hypotheses) behave the same way, and the integration tests repeat the check on every `pytest` run.
+
+**Single research campaign** (`alphaswarm run`). It recovered the planted 5-day reversal, low-volatility and 60-day momentum signals (rank correlation 0.87–1.0 with the true signals). The combined book's holdout Sharpe stayed close to its validation Sharpe. The high-turnover volume signal was correctly rejected as too costly to trade.
+
+Example outputs: [autopilot report](docs/example_autopilot_report.md) (walk-forward replay) and [research report](docs/example_research_report.md) (single campaign).
+
+Throughput is about 15 hypotheses per second on a 2,000 × 300 panel on a 4-vCPU machine. Cost grows linearly with dates × assets.
 
 ---
 
@@ -149,29 +203,31 @@ Throughput is about 15 hypotheses per second on a 2,000 × 300 panel on a 4-vCPU
 ```bash
 pip install -e ".[llm]"
 ant auth login            # or: export ANTHROPIC_API_KEY=...
-alphaswarm run --llm --state runs/demo_llm
+alphaswarm autopilot --config examples/autopilot_replay.toml --llm
 ```
 
-The LLM agent uses `claude-opus-5-5` with structured JSON output, so responses always parse. **Server-side refusal fallbacks are switched on by default**: if the model declines a request, the API retries it on a fallback model. Set `llm.use_fallbacks = false` to turn this off. Settings live under `[llm]` (`model`, `effort`, `proposals_per_round`, `every_n_rounds`).
+The LLM agent uses `claude-opus-5-5` with structured JSON output, so responses always parse. **Server-side refusal fallbacks are switched on by default**: if the model declines, the API retries on a fallback model. Set `llm.use_fallbacks = false` to turn this off.
 
-Its proposals go through exactly the same evaluation and critic gates as the genetic agent's. The meta agent sizes its budget by its hit rate, so it has to earn its place. API failures are logged and the round continues without it. Each call is billed at standard API rates; `every_n_rounds` controls how often it is called.
+Its proposals pass through exactly the same evaluation and critic gates as everyone else's, and its budget follows its hit rate. API failures are logged and the cycle continues without it. Calls are billed at standard API rates; `llm.every_n_rounds` controls how often it is asked.
 
 ---
 
 ## Configuration
 
-`alphaswarm init-config` prints every setting with its default. The most important ones:
+`alphaswarm init-config` prints every setting. The most important ones:
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `split.train / validation / embargo` | 0.5 / 0.3 / 10 | Time split; the remainder is the holdout |
-| `backtest.delay` | 1 | Days between signal and execution |
-| `backtest.cost_bps` | 5 | One-way cost per unit traded (commission + spread + impact) |
-| `backtest.neutralize` | sector | `none`, `market` or `sector` |
+| `split.train / validation / embargo` | 0.5 / 0.3 / 10 | Research split; the remainder is the holdout |
+| `backtest.delay / cost_bps / neutralize` | 1 / 5 / sector | Execution assumptions |
 | `universe.min_price / min_dollar_volume / top_n` | 1 / 0 / 0 | Point-in-time tradability filters |
 | `critic.min_val_sharpe / min_dsr / max_corr` | 0.75 / 0.90 / 0.65 | Acceptance bar |
-| `critic.dsr_variance` | null | `empirical` gives a stricter deflation |
-| `search.rounds / batch_size / max_depth` | 25 / 48 / 5 | Search budget |
+| `autopilot.lookback_days` | 0 (all) | Rolling research window |
+| `autopilot.research_every / max_research_every` | 5 / 40 | Adaptive research cadence (cycles) |
+| `autopilot.research_rounds / bootstrap_rounds / target_library` | 8 / 20 / 5 | Research budget |
+| `autopilot.health_window / decay_patience / broken_sharpe` | 126 / 3 / −1 | Retirement tests |
+| `autopilot.min_deploy_sharpe / switch_tolerance` | 0.5 / 0.25 | Champion/challenger rule |
+| `autopilot.max_drawdown / derisk_scale / capital` | 10% / 0.5 / 1 M | Risk control and order sizing |
 
 ---
 
@@ -179,21 +235,23 @@ Its proposals go through exactly the same evaluation and critic gates as the gen
 
 ```text
 alphaswarm/
-  bus.py               message bus + audit log
-  memory.py            knowledge base (persistent) and sealed result store
-  orchestrator.py      wiring, rounds, one-time holdout evaluation
+  autopilot.py         closed loop: cycles, persistence, lock, operations report
+  feeds.py             live (reloading) and replay (walk-forward) data feeds
+  agents/operations.py data, monitor, research director, deployment, execution agents
   agents/              researcher, llm_researcher, evaluator, critic, portfolio, meta
+  orchestrator.py      research swarm wiring and one-time holdout evaluation
+  bus.py, memory.py    message bus + audit log; knowledge base and sealed result store
   expr/                factor language: parser, canonical form, operators, cached evaluator, grammar
   analytics/           backtester, metrics (PSR/DSR), portfolio construction
   data/                panel, cleaning, point-in-time universe, loaders, synthetic market
-  live.py              daily targets and factor health
-  report.py, cli.py
-tests/                 operators vs pandas, no-lookahead, bus/memory, loaders, end-to-end swarm
+  live.py, report.py, cli.py
+tests/                 operators vs pandas, no-lookahead, bus/memory, loaders, swarm, autopilot loop
 ```
 
 ## Limitations
 
-* Daily close-to-close backtests with a flat cost model. Large books need a market-impact model, capacity limits and borrow costs for shorts.
-* Delisting returns are not modelled, and sector membership is taken as static.
-* The point-in-time correctness of extra data columns is the data provider's responsibility.
-* Statistical acceptance controls false discoveries. It does not guarantee future performance: alpha decays, so monitor with `alphaswarm health`.
+* Daily close-to-close simulation with a flat cost model. Large books need a market-impact model, capacity limits and borrow costs for shorts. Paper trading assumes fills at the close.
+* Orders are written to files for your OMS; there is no broker connection.
+* Delisting returns are not modelled, and sector membership is static.
+* Point-in-time correctness of extra data columns is the data provider's responsibility.
+* Statistical controls reduce false discoveries; they cannot guarantee future performance.

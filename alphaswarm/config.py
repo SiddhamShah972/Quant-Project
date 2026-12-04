@@ -22,6 +22,7 @@ __all__ = [
     "CriticConfig",
     "PortfolioConfig",
     "LLMConfig",
+    "AutopilotConfig",
     "RunConfig",
 ]
 
@@ -88,6 +89,36 @@ class LLMConfig:
 
 
 @dataclass
+class AutopilotConfig:
+    """Closed-loop operation: ingest -> monitor -> research -> deploy -> trade -> learn."""
+
+    cycles: int = 0  # cycles per invocation (0 = until the feed is exhausted, or forever when live)
+    interval_minutes: float = 0.0  # pause between cycles in live operation
+    lookback_days: int = 0  # rolling research window (0 = all history)
+    # replay: reveal history progressively to simulate (and test) the whole system walk-forward
+    replay: bool = False
+    replay_start_days: int = 1000
+    replay_step_days: int = 5
+    # research scheduling (adaptive)
+    research_every: int = 5  # cycles between scheduled research runs
+    max_research_every: int = 40  # back-off ceiling when research keeps finding nothing
+    research_rounds: int = 8
+    bootstrap_rounds: int = 20
+    target_library: int = 5  # research early whenever the library is smaller than this
+    # monitoring
+    health_window: int = 126  # days of recent performance tested against each factor's validated Sharpe
+    broken_sharpe: float = -1.0  # retire at once if recent Sharpe is below this AND z < -3 vs expectation
+    decay_patience: int = 3  # retire after this many consecutive cycles with z < -2 and negative Sharpe
+    # deployment (champion / challenger)
+    min_deploy_sharpe: float = 0.5  # challenger's holdout net Sharpe must reach this
+    switch_tolerance: float = 0.25  # challenger may trail the champion by at most this to replace it
+    # risk
+    max_drawdown: float = 0.10  # paper-book drawdown that triggers de-risking and research
+    derisk_scale: float = 0.5  # gross exposure multiplier while de-risked
+    capital: float = 1_000_000.0
+
+
+@dataclass
 class RunConfig:
     data: DataConfig = field(default_factory=DataConfig)
     universe: UniverseConfig = field(default_factory=UniverseConfig)
@@ -97,8 +128,9 @@ class RunConfig:
     critic: CriticConfig = field(default_factory=CriticConfig)
     portfolio: PortfolioConfig = field(default_factory=PortfolioConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
+    autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
     state_dir: str = "runs/default"
-    cache_mb: int = 768
+    cache_mb: int = 512  # sub-expression cache budget per evaluator
 
     # ------------------------------------------------------------------
     def to_dict(self) -> dict:

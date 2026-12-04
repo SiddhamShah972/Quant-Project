@@ -1,0 +1,17 @@
+# Walk-forward simulation of the whole autonomous loop on a synthetic market:
+# the autopilot starts with 1,250 days of history and receives 10 new days per cycle.
+#   alphaswarm autopilot --config examples/autopilot_replay.toml
+state_dir = "runs/autopilot_replay"
+
+[data.synthetic]
+n_assets = 300
+n_days = 2500
+seed = 3
+
+[autopilot]
+replay = true
+replay_start_days = 1250
+replay_step_days = 10
+research_every = 5
+research_rounds = 8
+bootstrap_rounds = 20
