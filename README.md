@@ -18,6 +18,10 @@ AlphaSwarm automates the whole cycle with eleven cooperating agents and puts the
 
 * **Research swarm.** Generates and evolves hypotheses, tests them out-of-sample with multiple-testing control, and combines the survivors into a portfolio.
 * **Autopilot.** Ingests new data every cycle and retires factors that decay in live trading. It decides on its own when to research, deploys a new portfolio only if it beats the incumbent, writes orders, paper-trades them, and feeds what it learns back into research.
+* **Real-time engine.** Scores and trades every incoming bar in about 5 ms (bar in to orders out, 300 stocks), while research runs in a background process and hot-swaps better portfolios in without ever blocking a decision.
+* **Fast compute.** Compiled multicore kernels make research 3.7 to 5.5x faster than NumPy. An optional GPU backend switches on only after it proves itself correct and faster on your machine.
+
+**See it working:** open [`docs/how_it_works.html`](docs/how_it_works.html) in a browser for an animated map of the whole machine, the two speeds, the safeguards and the results.
 
 On synthetic markets with planted alphas the loop finds them and trades them profitably, entirely on data it had never seen. On pure noise it **never deploys anything** (see [Validation](#validation)).
 
@@ -49,6 +53,38 @@ flowchart LR
 | **Deploy** | Champion/challenger: the new portfolio replaces the live one only if its holdout Sharpe clears a minimum and is not worse than the champion's. The champion is scored only on data after it was deployed. A champion that lost factors is pruned; if nothing is left, the book goes flat. |
 | **Trade** | Target weights, dollar values and share counts go to `outbox/latest_targets.csv` with a JSON manifest. Each position is valued on later prices only, building a **fully out-of-sample paper track record** (`track_record.csv`). |
 | **Learn** | The track record drives risk control and research triggers. Research outcomes drive the research cadence. Everything persists, so every cycle starts from what the previous ones learned. |
+
+## Real time
+
+```text
+fast path, every bar (timed):   bar -> validate -> history -> book P&L -> score portfolio -> orders
+after the orders are out:       collect finished research -> monitor factors and risk -> schedule research
+background process:             research swarm on a snapshot -> challenger -> champion/challenger swap
+```
+
+| Step (300 stocks, 4-core machine) | Measured |
+|---|---|
+| Score one bar (3-factor portfolio) | 1.2 ms |
+| Bar in to orders out, median / p99 (14-factor portfolio, research running) | 5.4 ms / 10.3 ms |
+| Background research run | seconds to a minute, never on the decision path |
+
+* **Constant time per bar.** Every factor's look-back is computed in advance from its expression, so the scorer only reads a short trailing window. Its output is identical to a full-history backtest (tested, including turnover smoothing).
+* **Research never blocks trading.** It runs in a separate process that reads the knowledge base and returns what it found; the trading process merges it and stays the only writer. A research crash is logged and the next bar trades as usual. The live path is pinned to one core so research cannot slow it down.
+* **Bar sources:** `ReplayStream` (history at any pace), `DirectoryStream` (an inbox folder; one file per bar from a vendor job or a broker websocket bridge), `QueueStream` (push bars from Python). Minute bars work too: set `backtest.bars_per_year = 98280`.
+* **Outputs:** `outbox/latest_targets.csv` and `latest_orders.json` on every rebalance, a forward-only `track_record.csv`, and `realtime_report.md` with latency percentiles.
+
+## Speed and compute
+
+| Universe | NumPy | Compiled kernels (numba, 4 cores) | Speed-up |
+|---|---|---|---|
+| 300 stocks x 8 years | 90 ms / hypothesis | 24 ms | 3.7x |
+| 1,000 stocks x 10 years | 378 ms | 96 ms | 3.9x |
+| 3,000 stocks x 20 years | 3,770 ms | 687 ms | 5.5x |
+
+* Kernels are fused and parallel across cores. They agree with the NumPy reference to 1e-8 on every operator, and the tests check this on 120 random expressions.
+* Research agents screen hypotheses on training rows only, which is about 37% less work with identical statistics. Full series are computed only for the few candidates sent to validation.
+* **GPU (optional).** On consumer GPUs such as a laptop GTX 1650, screening runs in float32, because double precision there is 32x slower. At start-up the swarm times CPU against GPU on real hypotheses and checks the results agree. It uses the GPU only if it is correct and at least 1.3x faster, and the decision appears in every report. Validation, portfolio construction and trading always run in float64 on the CPU. To enable it, install the NVIDIA driver and CUDA Toolkit 12.x, then run `alphaswarm bench`: it reports whether the GPU is detected and what it gains. The kernels are verified in numba's CUDA simulator. They have not been timed on real GPU hardware in this repository, which is exactly what the calibration does on your machine.
+* Per-bar live scoring stays on the CPU: the work is too small for a GPU to pay off.
 
 ## The research swarm
 
@@ -98,8 +134,14 @@ All agents communicate only through publish/subscribe message buses. Every messa
 ## Quick start
 
 ```bash
-pip install -e ".[dev]"          # numpy + pandas; extras: [llm] [yahoo] [parquet]
-pytest                           # 72 tests, ~45 s
+pip install -e ".[dev]"          # numpy, pandas, numba; extras: [fast] [llm] [yahoo] [parquet]
+pytest                           # 100 tests, ~70 s
+alphaswarm bench                 # measure this machine: CPU backends, GPU if present, live latency
+
+# Real time: trade every bar, research in the background (replayed market, 20 bars/s)
+alphaswarm realtime --replay --replay-start 1500 --speed 20
+#   ...live: one CSV/Parquet file per bar dropped into an inbox folder
+alphaswarm realtime --config my_config.toml --inbox data/inbox
 
 # Walk-forward simulation of the whole autonomous system on a synthetic market
 alphaswarm autopilot --config examples/autopilot_replay.toml
@@ -228,6 +270,10 @@ Its proposals pass through exactly the same evaluation and critic gates as every
 | `autopilot.health_window / decay_patience / broken_sharpe` | 126 / 3 / −1 | Retirement tests |
 | `autopilot.min_deploy_sharpe / switch_tolerance` | 0.5 / 0.25 | Champion/challenger rule |
 | `autopilot.max_drawdown / derisk_scale / capital` | 10% / 0.5 / 1 M | Risk control and order sizing |
+| `realtime.async_research / research_every_bars / monitor_every_bars` | on / 20 / 5 | Real-time engine cadence |
+| `realtime.rebalance_threshold / live_threads / max_history_bars` | 0 / 1 / 0 | Trade filter, cores for the live path, memory cap |
+| `compute.cpu / gpu / gpu_dtype` | auto / auto / float32 | Compiled kernels when installed; GPU only if calibration passes |
+| `backtest.bars_per_year` | 252 | Annualisation (98,280 for 1-minute bars) |
 
 ---
 
@@ -235,23 +281,30 @@ Its proposals pass through exactly the same evaluation and critic gates as every
 
 ```text
 alphaswarm/
+  realtime.py          real-time engine: streaming scorer, per-bar paper book, background research
+  streams.py           replay, inbox-folder and push-queue bar sources
+  bench.py             speed measurement and backend recommendation
   autopilot.py         closed loop: cycles, persistence, lock, operations report
   feeds.py             live (reloading) and replay (walk-forward) data feeds
   agents/operations.py data, monitor, research director, deployment, execution agents
   agents/              researcher, llm_researcher, evaluator, critic, portfolio, meta
   orchestrator.py      research swarm wiring and one-time holdout evaluation
   bus.py, memory.py    message bus + audit log; knowledge base and sealed result store
-  expr/                factor language: parser, canonical form, operators, cached evaluator, grammar
+  expr/                factor language: parser, canonical form, operators, cached evaluator, grammar,
+                       kernels.py (compiled CPU), gpu.py (CUDA)
+docs/how_it_works.html animated visual explainer (open in a browser)
   analytics/           backtester, metrics (PSR/DSR), portfolio construction
   data/                panel, cleaning, point-in-time universe, loaders, synthetic market
   live.py, report.py, cli.py
-tests/                 operators vs pandas, no-lookahead, bus/memory, loaders, swarm, autopilot loop
+tests/                 operators vs pandas, kernels vs reference, GPU in the CUDA simulator, no-lookahead,
+                       streaming == batch, bus/memory, loaders, swarm, autopilot, real-time engine
 ```
 
 ## Limitations
 
 * Daily close-to-close simulation with a flat cost model. Large books need a market-impact model, capacity limits and borrow costs for shorts. Paper trading assumes fills at the close.
-* Orders are written to files for your OMS; there is no broker connection.
+* Orders are written to files for your OMS; there is no broker connection. Real-time latency is measured inside the engine, not including your data feed or OMS.
+* The GPU path is verified for correctness in a simulator but has not been timed on real GPU hardware here; the start-up calibration decides on your machine.
 * Delisting returns are not modelled, and sector membership is static.
 * Point-in-time correctness of extra data columns is the data provider's responsibility.
 * Statistical controls reduce false discoveries; they cannot guarantee future performance.

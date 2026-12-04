@@ -1,0 +1,489 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AlphaSwarm Machine Map</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=Inter:wght@400;500;600&display=swap">
+<style>
+/* VOICE work: a technical explainer with energy, every number real or marked synthetic
+   IDEA an engineering datasheet for a living circuit: chips on a board, a data bus, signals in flight
+   PICTURE the whole machine as a schematic, packets flowing along the real message routes, clickable stations
+   COLOUR white ground, cobalt title strip and bus, pale cobalt zones; packets in four validated series hues; night #0a0d18
+   TYPE Space Grotesk 600 for titles and figures, Inter for text
+   LAYOUT strip with title + four figures; map full width with a side panel; then latency, guardrails, results, compute, run */
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#0a0d18);--ink:light-dark(#0b1020,#e8ecff);--muted:light-dark(#4a5170,#a3abc8);--zone:light-dark(#eef2ff,#111a36);--line:light-dark(#c3cdf2,#2c386a);--chip:light-dark(#ffffff,#0f1631);--cob:#1240e0;--cobink:light-dark(#1240e0,#7d9bff);--grid:light-dark(#e6e9f2,#1d2546);--s1:light-dark(#257de0,#338ced);--s2:light-dark(#f47230,#e76624);--s3:light-dark(#00b894,#00a888);--s4:light-dark(#f2a600,#d28e05);--rej:light-dark(#9aa1b8,#5b6385)}
+:root[data-theme=light]{color-scheme:light}
+:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html{scroll-padding-top:16px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,sans-serif;overflow-x:clip}
+h1,h2,h3,.fig-num{font-family:"Space Grotesk",Inter,sans-serif;letter-spacing:-.02em;line-height:1.05}
+h1{font-size:clamp(34px,4.6vw,52px);margin:0 0 10px;text-wrap:balance}
+h2{font-size:clamp(26px,3vw,36px);margin:0 0 12px;text-wrap:balance}
+h3{font-size:19px;margin:0 0 6px}
+p{margin:0 0 12px;max-width:68ch}
+a{color:var(--cobink)}
+.band{padding-block:clamp(28px,4vw,56px);padding-inline:max(5vw,16px)}
+.wrap{max-width:1240px;margin:0 auto}
+.strip{background:var(--cob);color:#fff}
+.strip p{color:#dfe6ff}
+.top{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:clamp(20px,4vw,56px);align-items:end}
+.figs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:2px;background:#ffffff33;border-radius:10px;overflow:hidden}
+.figs div{background:var(--cob);padding:14px 16px}
+.fig-num{font-size:clamp(30px,3.4vw,44px);font-weight:700;white-space:nowrap}
+.figs small{display:block;font-size:13px;color:#dfe6ff;line-height:1.35}
+.note{font-size:13px;color:var(--muted)}
+.strip .note{color:#c9d4ff}
+.mapband{background:var(--bg);padding-top:24px}
+.mapgrid{display:grid;grid-template-columns:minmax(0,1fr) 300px;gap:20px;align-items:start}
+.scroll{overflow-x:auto;-webkit-overflow-scrolling:touch}
+.map{position:relative;height:clamp(460px,46vw,600px);min-width:820px}
+.map svg{position:absolute;inset:0;width:100%;height:100%}
+svg text{font:13px Inter,system-ui,sans-serif;fill:var(--ink);paint-order:stroke;stroke:var(--bg);stroke-width:4px;stroke-linejoin:round}
+svg .zt{font:600 15px "Space Grotesk",Inter,sans-serif;fill:var(--cobink);stroke:var(--zone)}
+svg .el{fill:var(--muted);font-size:12px}
+.node{cursor:pointer;outline:none}
+.node rect.body{fill:var(--chip);stroke:var(--line);stroke-width:1.5}
+.node .pin{stroke:var(--line);stroke-width:2}
+.node.hot rect.body{stroke:var(--cobink);stroke-width:3}
+.node.sel rect.body{stroke:var(--cobink);stroke-width:3;fill:var(--zone)}
+.node:focus-visible rect.body{stroke:var(--s2);stroke-width:3}
+.node .nl{font:600 13px "Space Grotesk",Inter,sans-serif}
+.panel{border:1px solid var(--line);border-radius:12px;padding:16px;background:var(--chip)}
+.panel h3{color:var(--cobink)}
+.panel dl{margin:8px 0 0;font-size:14px}
+.panel dt{font-weight:600;margin-top:8px}
+.panel dd{margin:0;color:var(--muted)}
+.ctl{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:12px 0 0}
+button{font:600 15px Inter,sans-serif;min-height:44px;padding:0 16px;border-radius:10px;border:1.5px solid var(--cobink);background:var(--bg);color:var(--cobink);cursor:pointer}
+button:hover{background:var(--zone)}
+button:focus-visible{outline:3px solid var(--s2);outline-offset:2px}
+.counters{display:grid;grid-template-columns:repeat(auto-fit,minmax(8.5em,1fr));gap:8px;margin-top:14px}
+.counters div{border-top:2px solid var(--line);padding-top:6px}
+.counters b{display:block;font:700 24px "Space Grotesk",sans-serif;font-variant-numeric:tabular-nums}
+.counters span{font-size:13px;color:var(--muted)}
+.legend{display:flex;flex-wrap:wrap;gap:6px 16px;font-size:13px;color:var(--muted);margin-top:10px}
+.legend i{display:inline-block;width:12px;height:12px;border-radius:50%;margin-right:6px;vertical-align:-1px}
+.legend i.ln{width:18px;height:3px;border-radius:2px;vertical-align:3px}
+.log{list-style:none;margin:12px 0 0;padding:0;font:12.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;height:196px;overflow:hidden}
+.log li{padding:3px 0;border-bottom:1px solid var(--grid);overflow-wrap:anywhere}
+.log b{color:var(--cobink);font-weight:600}
+.two{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.2fr);gap:clamp(20px,4vw,56px);align-items:center}
+.zoneband{background:var(--zone)}
+.ruler{display:grid;gap:10px}
+.rrow{display:grid;grid-template-columns:minmax(9em,15em) minmax(0,1fr);gap:12px;align-items:center;font-size:14px}
+.rbar{position:relative;height:22px}
+.rbar span{position:absolute;left:0;top:0;bottom:0;border-radius:0 4px 4px 0;background:var(--s1)}
+.rbar span.slow{background:var(--s4)}
+.rbar em{position:absolute;top:1px;font-style:normal;font-weight:600;white-space:nowrap;font-variant-numeric:tabular-nums}
+.axis{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);margin-left:calc(min(15em,40%) + 12px)}
+.three{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px}
+.card{background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:16px}
+.chart{position:relative;height:300px}
+.chart svg{position:absolute;inset:0;width:100%;height:100%}
+.tip{position:absolute;pointer-events:none;background:var(--ink);color:var(--bg);font-size:13px;padding:6px 9px;border-radius:8px;white-space:nowrap;opacity:0;transition:opacity .1s;z-index:2}
+.tip b{font-size:15px}
+.agents{display:grid;grid-template-columns:repeat(auto-fit,minmax(15em,1fr));gap:12px}
+.agents div{border-left:3px solid var(--cob);padding:4px 0 4px 12px}
+.agents b{font-family:"Space Grotesk",sans-serif}
+.agents p{font-size:14px;color:var(--muted);margin:2px 0 0}
+pre{background:var(--zone);border-radius:10px;padding:14px 16px;font-size:14px;margin:0;overflow-x:auto}
+.cmd{display:grid;gap:12px}
+.cmd div{position:relative}
+.cmd button{position:absolute;top:6px;right:6px;min-height:36px;font-size:13px;padding:0 10px}
+table{border-collapse:collapse;width:100%;font-size:14px}
+th,td{text-align:right;padding:6px 8px;border-bottom:1px solid var(--grid);font-variant-numeric:tabular-nums}
+th:first-child,td:first-child{text-align:left}
+details{margin-top:12px}
+summary{cursor:pointer;color:var(--cobink);font-weight:600;min-height:32px}
+footer{font-size:13px;color:var(--muted)}
+@media(max-width:980px){.mapgrid{grid-template-columns:minmax(0,1fr)}.three{grid-template-columns:minmax(0,1fr)}}
+@media(max-width:760px){.top,.two{grid-template-columns:minmax(0,1fr)}.rrow{grid-template-columns:minmax(0,1fr)}.axis{margin-left:0}}
+@media(prefers-reduced-motion:reduce){.tip{transition:none}}
+</style>
+</head>
+<body>
+<header class="band strip">
+ <div class="wrap top">
+  <div>
+   <h1>AlphaSwarm: a trading research machine that runs and improves itself</h1>
+   <p>Eleven agents turn raw prices into tested factors, a portfolio and orders, then watch how it trades and feed what they learn back into research. This page shows the wiring, the speeds and the safeguards.</p>
+   <p class="note">Performance figures come from this repository's synthetic markets and a 4-core cloud machine.</p>
+  </div>
+  <div class="figs" aria-label="Key figures">
+   <div><span class="fig-num">4.0</span><small>out-of-sample paper Sharpe over 1,249 days (synthetic market)</small></div>
+   <div><span class="fig-num">5.4 ms</span><small>bar in to orders out, median, 300 stocks</small></div>
+   <div><span class="fig-num">41/s</span><small>hypotheses backtested per second on 4 CPU cores</small></div>
+   <div><span class="fig-num">0</span><small>factors accepted from pure noise (9,408 tested)</small></div>
+  </div>
+ </div>
+</header>
+
+<section class="band mapband" aria-labelledby="maph">
+ <div class="wrap">
+  <h2 id="maph">The machine, running</h2>
+  <p>Every dot is a real message type flowing on its real route. Research happens on the message bus at the top; trading runs along the bottom; the outer loop carries what live trading teaches back to research. Select any station to see what it does.</p>
+  <div class="mapgrid">
+   <div>
+    <div class="scroll"><div class="map" id="map"><svg id="msvg" role="img" aria-label="Schematic of AlphaSwarm: data agent, research director, research swarm on a message bus, deployment, streaming scorer, execution, orders and monitor, with a feedback loop from monitor back to the research director"></svg></div></div>
+    <div class="legend" aria-label="Packet types">
+     <span><i style="background:var(--s1)"></i>hypotheses and data</span>
+     <span><i style="background:var(--s2)"></i>orders and P&amp;L</span>
+     <span><i style="background:var(--s3)"></i>accepted factors and deployments</span>
+     <span><i style="background:var(--s4)"></i>feedback and policy changes</span>
+     <span><i style="background:var(--rej)"></i>rejected by the critic</span>
+    </div>
+   </div>
+   <aside class="panel" aria-live="polite">
+    <h3 id="ptitle">Critic</h3>
+    <p id="prole" style="font-size:15px"></p>
+    <dl id="pdl"></dl>
+    <div class="ctl"><button id="play" type="button" aria-pressed="true">Pause</button><button id="burst" type="button">Run research now</button></div>
+    <div class="counters">
+     <div><b id="cBars">0</b><span>bars traded</span></div>
+     <div><b id="cHyp">0</b><span>hypotheses tested</span></div>
+     <div><b id="cAcc">0</b><span>factors accepted</span></div>
+     <div><b id="cLat">5.4 ms</b><span>last decision</span></div>
+    </div>
+    <ul class="log" id="log" aria-label="Message log"></ul>
+   </aside>
+  </div>
+  <p class="note">The animation replays the system's message flow at human speed with representative values; the counts and timings elsewhere on this page are measured.</p>
+ </div>
+</section>
+
+<section class="band zoneband" aria-labelledby="speedh">
+ <div class="wrap two">
+  <div>
+   <h2 id="speedh">Two speeds: orders in milliseconds, research in the background</h2>
+   <p>Each new bar takes the fast path: append it, book yesterday's position, score the deployed portfolio on a short trailing window and write orders. Scoring cost does not grow with history because every factor's look-back is bounded and computed in advance.</p>
+   <p>Research runs in a separate process on a snapshot. When it finishes, the champion/challenger rule decides whether its portfolio is swapped in for the next bar. Trading never waits for it.</p>
+  </div>
+  <div>
+   <div class="ruler" id="ruler"></div>
+   <div class="axis" aria-hidden="true"><span>1 ms</span><span>1 s</span><span>1 min</span><span>1 hour</span></div>
+   <p class="note" style="margin-top:8px">Log scale. Measured with 300 stocks; research time depends on rounds and universe size.</p>
+  </div>
+ </div>
+</section>
+
+<section class="band" aria-labelledby="trusth">
+ <div class="wrap">
+  <h2 id="trusth">Why the numbers can be trusted</h2>
+  <p>The costliest failure in systematic investing is a strategy that only looked good because thousands were tried. Three mechanisms stop that here.</p>
+  <div class="three">
+   <div class="card">
+    <h3>The bar rises with every trial</h3>
+    <p class="note">Validation Sharpe needed to pass the deflated Sharpe test (DSR ≥ 0.90) over 590 validation days, by number of independent ideas tested.</p>
+    <div class="chart" id="dsr"></div>
+   </div>
+   <div class="card">
+    <h3>Information barrier</h3>
+    <svg viewBox="0 0 320 210" role="img" aria-label="Train, validation and test segments; research agents see only training statistics, only the critic sees validation, the test segment is removed until the end" style="width:100%;height:auto;margin-top:6px">
+     <rect x="8" y="40" width="150" height="56" rx="6" fill="var(--s1)" opacity=".18"/><text x="83" y="73" text-anchor="middle">train 50%</text>
+     <rect x="166" y="40" width="88" height="56" rx="6" fill="var(--s4)" opacity=".22"/><text x="210" y="73" text-anchor="middle">validate 30%</text>
+     <rect x="262" y="40" width="50" height="56" rx="6" fill="var(--rej)" opacity=".35"/><text x="287" y="73" text-anchor="middle">test</text>
+     <line x1="162" y1="30" x2="162" y2="108" stroke="var(--ink)" stroke-width="2"/><line x1="258" y1="30" x2="258" y2="108" stroke="var(--ink)" stroke-width="2"/>
+     <text x="83" y="128" text-anchor="middle" class="el">research agents</text>
+     <text x="210" y="128" text-anchor="middle" class="el">critic only</text>
+     <text x="287" y="128" text-anchor="middle" class="el">sealed</text>
+     <text x="8" y="164">Embargo gaps stop overlap leaking.</text>
+     <text x="8" y="186">The test set is cut off until the end</text>
+     <text x="8" y="206">and every look at it is counted.</text>
+    </svg>
+   </div>
+   <div class="card">
+    <h3>Pure noise in, nothing out</h3>
+    <p style="font-size:15px">Given a market with no signal, the autopilot ran 23 research campaigns over five simulated years and tested 9,408 distinct hypotheses. It sent the 113 strongest to validation, accepted none and never deployed a portfolio.</p>
+    <p class="note">On a market with planted signals it recovered reversal, low-volatility and momentum and rejected a signal that costs more to trade than it earns.</p>
+   </div>
+  </div>
+ </div>
+</section>
+
+<section class="band zoneband" aria-labelledby="resh">
+ <div class="wrap two">
+  <div>
+   <h2 id="resh">Five years of decisions made before the data existed</h2>
+   <p>In walk-forward replay the autopilot starts with five years of history and receives ten new days per cycle. It researched 21 times, deployed 16 portfolio versions and retired one decaying factor without help. Each position is valued only on prices that arrived after it was taken.</p>
+   <p class="note">Synthetic market with planted signals: this shows the machinery works end to end without leaking information. Real markets carry far weaker signals.</p>
+   <details><summary>Table view</summary><table id="eqtab"><thead><tr><th>Measure</th><th>Value</th></tr></thead><tbody></tbody></table></details>
+  </div>
+  <div class="card">
+   <h3>Paper equity, net of costs</h3>
+   <div class="legend" style="margin:0 0 4px"><span><i class="ln" style="background:var(--s1)"></i>planted-signal market</span><span><i class="ln" style="background:var(--s2)"></i>pure-noise market (never traded)</span></div>
+   <div class="chart" id="eq"></div>
+  </div>
+ </div>
+</section>
+
+<section class="band" aria-labelledby="comph">
+ <div class="wrap two">
+  <div>
+   <h2 id="comph">Compute: CPU first, GPU only when it measurably wins</h2>
+   <p>Hot loops are compiled to native multicore code. Results match the reference implementation to 1e-8 on every operator. Screening runs on training rows only, which is about 37% less work with identical statistics.</p>
+   <p>On a GPU such as a laptop GTX 1650, screening runs in float32, because double precision there is 32× slower. At start-up the swarm times both and checks the results agree, then uses the GPU only if it is correct and at least 1.3× faster. Validation and everything that trades stay in float64 on the CPU.</p>
+   <details><summary>Table view</summary><table><thead><tr><th>Universe</th><th>NumPy ms</th><th>Compiled ms</th></tr></thead><tbody id="sptab"></tbody></table></details>
+  </div>
+  <div class="card">
+   <h3>Time per hypothesis, expression + backtest</h3>
+   <div class="legend" style="margin:0 0 4px"><span><i style="background:var(--s2)"></i>NumPy reference</span><span><i style="background:var(--s1)"></i>compiled multicore kernels</span></div>
+   <div class="chart" id="speed" style="height:240px"></div>
+  </div>
+ </div>
+</section>
+
+<section class="band zoneband" aria-labelledby="agh">
+ <div class="wrap">
+  <h2 id="agh">Eleven agents, one bus each</h2>
+  <div class="agents" id="agents"></div>
+ </div>
+</section>
+
+<section class="band" aria-labelledby="runh">
+ <div class="wrap two">
+  <div>
+   <h2 id="runh">Run it</h2>
+   <p>Install, measure your machine, then watch the real-time engine trade a replayed market while research runs beside it. Live use watches an inbox folder for one CSV or Parquet file per bar and writes orders to an outbox.</p>
+  </div>
+  <div class="cmd" id="cmds"></div>
+ </div>
+</section>
+<footer class="band strip"><div class="wrap"><p class="note">AlphaSwarm · reports in each state directory: autopilot_report.md, realtime_report.md, research/*/report.md · audit trails: pipeline.jsonl, messages.jsonl</p></div></footer>
+
+<script>
+{
+const EQ = [["2020-10-16",1.0023],["2020-10-23",0.9992],["2020-10-30",1.0004],["2020-11-06",1.0064],["2020-11-13",1.0087],["2020-11-23",1.0106],["2020-11-30",1.009],["2020-12-07",1.0036],["2020-12-14",1.0016],["2020-12-21",0.9936],["2020-12-29",0.995],["2021-01-05",0.9989],["2021-01-12",0.9982],["2021-01-19",0.9948],["2021-01-27",1.0031],["2021-02-03",1.0073],["2021-02-10",1.0064],["2021-02-17",1.0039],["2021-02-24",1.0073],["2021-03-04",1.0155],["2021-03-11",1.0144],["2021-03-18",1.0125],["2021-03-25",1.0005],["2021-04-02",1.0096],["2021-04-09",1.0028],["2021-04-16",1.0106],["2021-04-23",1.0128],["2021-04-30",1.0276],["2021-05-10",1.0407],["2021-05-17",1.0438],["2021-05-24",1.0479],["2021-05-31",1.0512],["2021-06-08",1.0511],["2021-06-15",1.0556],["2021-06-22",1.0574],["2021-06-29",1.0569],["2021-07-06",1.0554],["2021-07-14",1.0702],["2021-07-21",1.0706],["2021-07-28",1.068],["2021-08-04",1.0662],["2021-08-12",1.0557],["2021-08-19",1.0669],["2021-08-26",1.0693],["2021-09-02",1.0643],["2021-09-09",1.0697],["2021-09-17",1.0685],["2021-09-24",1.0736],["2021-10-01",1.0748],["2021-10-08",1.0829],["2021-10-18",1.0899],["2021-10-25",1.087],["2021-11-01",1.0826],["2021-11-08",1.0981],["2021-11-15",1.0933],["2021-11-23",1.0903],["2021-11-30",1.1028],["2021-12-07",1.1123],["2021-12-14",1.1176],["2021-12-22",1.1263],["2021-12-29",1.1391],["2022-01-05",1.1424],["2022-01-12",1.1544],["2022-01-19",1.1649],["2022-01-27",1.1793],["2022-02-03",1.1944],["2022-02-10",1.1932],["2022-02-17",1.195],["2022-02-25",1.1912],["2022-03-04",1.1972],["2022-03-11",1.2078],["2022-03-18",1.2111],["2022-03-25",1.2124],["2022-04-04",1.2235],["2022-04-11",1.2368],["2022-04-18",1.2435],["2022-04-25",1.238],["2022-05-03",1.2495],["2022-05-10",1.2524],["2022-05-17",1.2621],["2022-05-24",1.2773],["2022-05-31",1.2756],["2022-06-08",1.2788],["2022-06-15",1.286],["2022-06-22",1.2901],["2022-06-29",1.2854],["2022-07-07",1.2908],["2022-07-14",1.2872],["2022-07-21",1.2926],["2022-07-28",1.2878],["2022-08-04",1.2995],["2022-08-12",1.3149],["2022-08-19",1.3162],["2022-08-26",1.3243],["2022-09-02",1.324],["2022-09-12",1.3425],["2022-09-19",1.3524],["2022-09-26",1.3549],["2022-10-03",1.3578],["2022-10-10",1.3652],["2022-10-18",1.3579],["2022-10-25",1.3594],["2022-11-01",1.3626],["2022-11-08",1.3651],["2022-11-16",1.3675],["2022-11-23",1.3805],["2022-11-30",1.3784],["2022-12-07",1.3868],["2022-12-14",1.3923],["2022-12-22",1.3962],["2022-12-29",1.4022],["2023-01-05",1.3999],["2023-01-12",1.3962],["2023-01-20",1.3916],["2023-01-27",1.3907],["2023-02-03",1.4051],["2023-02-10",1.4092],["2023-02-17",1.4144],["2023-02-27",1.4209],["2023-03-06",1.4217],["2023-03-13",1.4221],["2023-03-20",1.4222],["2023-03-28",1.4283],["2023-04-04",1.4233],["2023-04-11",1.4179],["2023-04-18",1.4265],["2023-04-25",1.4261],["2023-05-03",1.4424],["2023-05-10",1.4436],["2023-05-17",1.4466],["2023-05-24",1.4569],["2023-06-01",1.458],["2023-06-08",1.4592],["2023-06-15",1.4797],["2023-06-22",1.4778],["2023-06-29",1.4918],["2023-07-07",1.4925],["2023-07-14",1.4989],["2023-07-21",1.5051],["2023-07-28",1.5059],["2023-08-07",1.5184],["2023-08-14",1.525],["2023-08-21",1.5237],["2023-08-28",1.5226],["2023-09-04",1.5139],["2023-09-12",1.5143],["2023-09-19",1.5041],["2023-09-26",1.5051],["2023-10-03",1.5097],["2023-10-11",1.5095],["2023-10-18",1.5205],["2023-10-25",1.5274],["2023-11-01",1.5308],["2023-11-08",1.5309],["2023-11-16",1.5309],["2023-11-23",1.525],["2023-11-30",1.5305],["2023-12-07",1.5432],["2023-12-15",1.5585],["2023-12-22",1.5591],["2023-12-29",1.5632],["2024-01-05",1.5729],["2024-01-12",1.5675],["2024-01-22",1.5737],["2024-01-29",1.5743],["2024-02-05",1.5776],["2024-02-12",1.5805],["2024-02-20",1.5939],["2024-02-27",1.6071],["2024-03-05",1.6193],["2024-03-12",1.6112],["2024-03-19",1.6053],["2024-03-27",1.6105],["2024-04-03",1.6091],["2024-04-10",1.6108],["2024-04-17",1.6185],["2024-04-25",1.6233],["2024-05-02",1.6269],["2024-05-09",1.641],["2024-05-16",1.6469],["2024-05-23",1.6529],["2024-05-31",1.6516],["2024-06-07",1.6554],["2024-06-14",1.6584],["2024-06-21",1.6777],["2024-07-01",1.6965],["2024-07-08",1.704],["2024-07-15",1.7191],["2024-07-22",1.7167],["2024-07-29",1.7195],["2024-08-06",1.7276],["2024-08-13",1.7264],["2024-08-20",1.7313],["2024-08-27",1.7437],["2024-09-04",1.7586],["2024-09-11",1.7591],["2024-09-18",1.7546],["2024-09-25",1.7507],["2024-10-02",1.757],["2024-10-10",1.757],["2024-10-17",1.7611],["2024-10-24",1.7664],["2024-10-31",1.7785],["2024-11-08",1.7783],["2024-11-15",1.771],["2024-11-22",1.7856],["2024-11-29",1.7899],["2024-12-06",1.785],["2024-12-16",1.79],["2024-12-23",1.7948],["2024-12-30",1.8084],["2025-01-06",1.8069],["2025-01-14",1.8103],["2025-01-21",1.8139],["2025-01-28",1.81],["2025-02-04",1.8132],["2025-02-11",1.8074],["2025-02-19",1.8103],["2025-02-26",1.8213],["2025-03-05",1.8141],["2025-03-12",1.8283],["2025-03-20",1.8361],["2025-03-27",1.8374],["2025-04-03",1.8287],["2025-04-10",1.8345],["2025-04-17",1.8433],["2025-04-25",1.843],["2025-05-02",1.8471],["2025-05-09",1.8591],["2025-05-16",1.8638],["2025-05-26",1.868],["2025-06-02",1.8682],["2025-06-09",1.8793],["2025-06-16",1.9017],["2025-06-23",1.9165],["2025-07-01",1.9305],["2025-07-08",1.932],["2025-07-15",1.9445],["2025-07-22",1.961],["2025-07-30",1.9726]];
+const $ = s => document.querySelector(s);
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+/* ---------- stations ---------- */
+const N = {
+ data:{l:"Data agent",x:.10,y:.80,role:"Ingests each new bar or file, rejects stale or half-delivered bars, and keeps the history the rest of the machine reads.",in:"market bars (inbox folder, push API, replay)",out:"data.updated, data snapshots for research",learn:"Guards: stale data skips the cycle; a bar covering under half the usual names is not traded."},
+ director:{l:"Research director",x:.10,y:.30,role:"Decides when research is worth running: at bootstrap, after a retirement or drawdown, when the library is thin, or on a schedule.",in:"monitor.report",out:"research jobs (background process)",learn:"Backs off its schedule (5 to 40 cycles) when research keeps finding nothing."},
+ researcher:{l:"Researcher",x:.30,y:.15,role:"Evolves factor expressions such as neg(ts_sum(returns, 5)) by mutation, crossover and wrapping.",in:"round.start, evaluation results, critic verdicts",out:"hypothesis.proposed, validation.requested",learn:"Bandit over its operators, priors over building blocks, carries its best ideas into the next run."},
+ llm:{l:"LLM researcher",x:.43,y:.15,role:"Optional: asks Claude for economically motivated factors given the library and recent rejections.",in:"evaluation results, rejections, its own syntax errors",out:"hypothesis.proposed",learn:"Its share of the budget follows its measured hit rate."},
+ evaluator:{l:"Evaluator",x:.57,y:.15,role:"Backtests each hypothesis on training data only: net Sharpe after costs, IC, turnover, novelty.",in:"hypothesis.proposed",out:"evaluation.completed (training statistics only)",learn:"Fitness uses the meta agent's current complexity and novelty penalties."},
+ critic:{l:"Critic",x:.70,y:.15,role:"The only agent that sees validation data. Accepts a factor only if it survives out of sample after a deflated Sharpe test.",in:"validation.requested",out:"factor.accepted, factor.rejected with reasons",learn:"Its bar rises with the number of trials on overlapping validation data."},
+ meta:{l:"Meta agent",x:.33,y:.45,role:"Watches every message and re-tunes the search: explore on stagnation, simplify on overfitting, push novelty on redundancy.",in:"every topic",out:"meta.policy with a written rationale",learn:"Policy persists across runs and reverts halfway to defaults each run."},
+ kb:{l:"Knowledge base",x:.50,y:.45,role:"Library, the ledger of every hypothesis ever tested, validation trials and all learned agent state, saved atomically.",in:"accepted factors, trials, agent state",out:"library and priors for every later run",learn:"Makes multiple-testing honest across runs and stops ideas being paid for twice."},
+ portfolio:{l:"Portfolio agent",x:.67,y:.45,role:"Combines the library (equal, ICIR or shrunk mean-variance) with turnover smoothing, chosen on validation.",in:"library.updated",out:"challenger portfolio",learn:"Refits whenever the library changes."},
+ deploy:{l:"Deployment",x:.90,y:.30,role:"Champion versus challenger: a new portfolio replaces the live one only if its holdout Sharpe clears the bar and is not worse.",in:"research results",out:"portfolio.promoted, kept, pruned or halted",learn:"Goes flat rather than trade a portfolio whose factors were all retired."},
+ scorer:{l:"Streaming scorer",x:.34,y:.80,role:"Scores the deployed portfolio on the latest bar using only a bounded trailing window, identical to a full backtest.",in:"each bar, hot-swapped portfolios",out:"target weights",learn:"Constant time per bar, pinned to one core so research cannot slow it."},
+ exec:{l:"Execution",x:.56,y:.80,role:"Writes dollar-neutral targets, books each position's P&L on later prices only, and keeps the out-of-sample track record.",in:"target weights, returns",out:"orders.generated, pnl.updated",learn:"Optional rebalance threshold skips trades smaller than it."},
+ outbox:{l:"Orders",x:.76,y:.80,role:"latest_targets.csv and a JSON manifest for your order management system: weights, dollars, shares.",in:"orders.generated",out:"files for your OMS",learn:"Atomic writes: an OMS never reads a half-written file."},
+ monitor:{l:"Monitor",x:.92,y:.80,role:"Tests every live factor against a haircut of its validated Sharpe and watches the paper book's drawdown.",in:"data.updated, paper P&L",out:"factor.retired, risk.update, research triggers",learn:"Retires broken factors at once and decaying ones after a patience period; halves exposure in drawdowns."}
+};
+const BUSY = .30;
+const ROUTES = {
+ bars:[[0,.80],[.10,.80]], fast:[[.10,.80],[.34,.80],[.56,.80],[.76,.80]], pnl:[[.56,.80],[.56,.91],[.92,.91],[.92,.80]],
+ loop:[[.92,.80],[.985,.80],[.985,.975],[.015,.975],[.015,.30],[.10,.30]], snap:[[.10,.80],[.10,.30]], run:[[.10,.30],[.26,.30]],
+ chal:[[.74,.30],[.90,.30]], swap:[[.90,.30],[.90,.66],[.34,.66],[.34,.80]], rail:[[.26,.30],[.74,.30]]
+};
+const viaBus = (a, b) => [[N[a].x, N[a].y], [N[a].x, BUSY], [N[b].x, BUSY], [N[b].x, N[b].y]];
+const LABELS = [["market bars",.005,.765,"start"],["bar",.22,.785,"middle"],["target weights",.45,.785,"middle"],["orders",.66,.785,"middle"],
+ ["paper P&L",.74,.895,"middle"],["retire · de-risk · research triggers",.5,.96,"middle"],["snapshot",.112,.56,"start"],["run research",.255,.265,"end"],
+ ["challenger",.745,.265,"start"],["hot-swap portfolio",.62,.645,"middle"]];
+
+const svg = $("#msvg"), box = $("#map");
+let W = 0, H = 0, sel = "critic";
+const P = (x, y) => [x * W, y * H];
+const path = pts => pts.map((p, i) => (i ? "L" : "M") + P(...p).map(v => v.toFixed(1)).join(",")).join(" ");
+function drawMap() {
+ W = box.clientWidth; H = box.clientHeight;
+ const [zx, zy] = P(.24, .04), [zx2, zy2] = P(.76, .58);
+ let s = `<defs><marker id="ah" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L8,4L0,8z" fill="var(--line)"/></marker></defs>`;
+ s += `<rect x="${zx}" y="${zy}" width="${zx2 - zx}" height="${zy2 - zy}" rx="16" fill="var(--zone)"/>`;
+ s += `<text class="zt" x="${zx + 14}" y="${zy + 22}">Research swarm · message bus</text>`;
+ s += `<text class="el" x="${zx2 - 14}" y="${zy2 - 10}" text-anchor="end" style="stroke:var(--zone)">compute: compiled CPU kernels · GPU when it wins</text>`;
+ for (const k of ["bars","fast","pnl","loop","snap","run","chal","swap"]) s += `<path d="${path(ROUTES[k])}" fill="none" stroke="var(--line)" stroke-width="2" ${k === "loop" ? 'stroke-dasharray="1 0"' : ""} marker-end="url(#ah)"/>`;
+ s += `<path d="${path(ROUTES.rail)}" fill="none" stroke="var(--cob)" stroke-width="6" stroke-linecap="round" opacity=".85"/>`;
+ for (const k of ["researcher","llm","evaluator","critic","meta","kb","portfolio"]) {
+  const [x, y] = P(N[k].x, N[k].y), [, by] = P(0, BUSY);
+  s += `<line x1="${x}" y1="${y}" x2="${x}" y2="${by}" stroke="var(--cob)" stroke-width="2" ${k === "meta" ? 'stroke-dasharray="3 4"' : ""} opacity=".6"/>`;
+ }
+ for (const [t, x, y, a] of LABELS) { const [px, py] = P(x, y); s += `<text class="el" x="${px}" y="${py}" text-anchor="${a}">${esc(t)}</text>`; }
+ for (const [k, n] of Object.entries(N)) {
+  const [x, y] = P(n.x, n.y), w = Math.max(84, n.l.length * 6.9 + 16), h = 34;
+  let pins = "";
+  for (let i = 1; i < 5; i++) { const px = x - w / 2 + i * w / 5; pins += `<line class="pin" x1="${px}" y1="${y - h / 2 - 5}" x2="${px}" y2="${y - h / 2}"/><line class="pin" x1="${px}" y1="${y + h / 2}" x2="${px}" y2="${y + h / 2 + 5}"/>`; }
+  s += `<g class="node${k === sel ? " sel" : ""}" data-k="${k}" tabindex="0" role="button" aria-label="${esc(n.l)}">${pins}<rect class="body" x="${x - w / 2}" y="${y - h / 2}" width="${w}" height="${h}" rx="7"/><text class="nl" x="${x}" y="${y + 4.5}" text-anchor="middle" style="stroke:var(--chip);stroke-width:3px">${esc(n.l)}</text></g>`;
+ }
+ s += `<g id="pk"></g><g id="tags"></g>`;
+ svg.innerHTML = s;
+}
+const mapObs = new ResizeObserver(drawMap); mapObs.observe(box);
+
+function showPanel(k) {
+ sel = k; const n = N[k];
+ $("#ptitle").textContent = n.l; $("#prole").textContent = n.role;
+ $("#pdl").innerHTML = [["Listens to", n.in], ["Publishes", n.out], ["Learns or guards", n.learn]].map(([a, b]) => `<dt>${a}</dt><dd>${esc(b)}</dd>`).join("");
+ svg.querySelectorAll(".node").forEach(g => g.classList.toggle("sel", g.dataset.k === k));
+}
+svg.addEventListener("click", e => { const g = e.target.closest(".node"); if (g) showPanel(g.dataset.k); });
+svg.addEventListener("keydown", e => { const g = e.target.closest(".node"); if (g && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); showPanel(g.dataset.k); } });
+showPanel("critic");
+
+/* ---------- packets ---------- */
+const COL = {d:"var(--s1)", o:"var(--s2)", a:"var(--s3)", f:"var(--s4)", r:"var(--rej)"};
+let packets = [], tags = [], playing = !reduce, lastTs = 0, clock = 0, nextBar = 0, nextResearch = 1.2, bars = 0, hyp = 0, acc = 0, version = 16;
+const seg = pts => { let L = 0; const s = []; for (let i = 1; i < pts.length; i++) { const d = Math.hypot((pts[i][0] - pts[i - 1][0]) * W, (pts[i][1] - pts[i - 1][1]) * H); s.push(d); L += d; } return {pts, s, L}; };
+function send(route, c, delay = 0, done) { packets.push({r: seg(route), c, t: -delay, done, r0: 4.5}); }
+function at(p, dist) { let d = dist; for (let i = 0; i < p.s.length; i++) { if (d <= p.s[i]) { const f = p.s[i] ? d / p.s[i] : 0, a = p.pts[i], b = p.pts[i + 1]; return [(a[0] + (b[0] - a[0]) * f) * W, (a[1] + (b[1] - a[1]) * f) * H]; } d -= p.s[i]; } const e = p.pts[p.pts.length - 1]; return [e[0] * W, e[1] * H]; }
+const EXPR = ["neg(ts_decay(ts_max(returns, 20), 10))","ts_sum(ts_min(ts_mean(returns, 20), 40), 5)","neg(ts_max(cs_zscore(returns), 10))","cs_zscore(ts_decay(ts_mean(returns, 60), 40))","grp_demean(ts_rank(vwap, 10))","ts_corr(close, volume, 20)","neg(ts_std(returns, 20))"];
+const REASONS = ["low_dsr","decay","weak_oos","cost_drag","redundant","sign_flip"];
+function log(topic, text) {
+ const li = document.createElement("li"); const b = document.createElement("b"); b.textContent = topic; li.append(b, " " + text);
+ const ul = $("#log"); ul.prepend(li); while (ul.children.length > 9) ul.lastChild.remove();
+}
+function pulse(k) { const g = svg.querySelector(`.node[data-k="${k}"]`); if (!g) return; g.classList.add("hot"); setTimeout(() => g.classList.remove("hot"), 380); }
+function tag(text, k) { tags.push({text, x: N[k].x, y: N[k].y - .075, life: 1.6}); }
+function research(retire) {
+ if (retire) { send(ROUTES.loop, "f", 0, () => { pulse("director"); log("factor.retired", "live decay: Sharpe far below expectation"); }); }
+ send(ROUTES.snap, "d", retire ? 1.4 : 0);
+ send(ROUTES.run, "f", retire ? 2.0 : .6, () => { pulse("researcher"); log("round.start", "research job submitted (background process)"); });
+ const t0 = retire ? 2.5 : 1.1;
+ for (let i = 0; i < 7; i++) send(viaBus(i % 3 ? "researcher" : "llm", "evaluator"), "d", t0 + i * .16, () => { hyp++; pulse("evaluator"); });
+ send(viaBus("evaluator", "researcher"), "d", t0 + 1.5, () => log("evaluation.completed", "7 results, training statistics only"));
+ send(viaBus("meta", "researcher"), "f", t0 + 1.7, () => log("meta.policy", "submit bar 1.30 → 1.45 (overfit rate high)"));
+ const n = 1 + (Math.random() < .5);
+ for (let i = 0; i < n; i++) {
+  const ex = EXPR[Math.floor(Math.random() * EXPR.length)], win = Math.random() < .3;
+  send(viaBus("researcher", "critic"), "d", t0 + 2.1 + i * .5, () => {
+   pulse("critic");
+   if (!win) { const r = REASONS[Math.floor(Math.random() * REASONS.length)]; tag(r, "critic"); log("factor.rejected", `${r}: ${ex}`); return; }
+   acc++; log("factor.accepted", `DSR 0.97: ${ex}`);
+   send(viaBus("critic", "kb"), "a", 0, () => pulse("kb"));
+   send(viaBus("critic", "portfolio"), "a", .1, () => { pulse("portfolio");
+    send([[N.portfolio.x, N.portfolio.y], [N.portfolio.x, BUSY], ...ROUTES.chal], "a", 0, () => { pulse("deploy");
+     send(ROUTES.swap, "a", 0, () => { pulse("scorer"); version++; log("portfolio.promoted", `v${version}: challenger beats champion on holdout`); }); }); });
+  });
+ }
+}
+function bar() {
+ bars++; const lat = Math.max(2.8, 5.4 + (Math.random() - .45) * 3.2);
+ $("#cLat").textContent = lat.toFixed(1) + " ms";
+ send(ROUTES.bars, "d", 0, () => pulse("data"));
+ send(ROUTES.fast, "o", .25, () => { pulse("outbox"); if (bars % 3 === 0) log("orders.generated", `${110 + Math.floor(Math.random() * 9)} long / ${108 + Math.floor(Math.random() * 9)} short in ${lat.toFixed(1)} ms`); });
+ send(ROUTES.pnl, "o", .9, () => pulse("monitor"));
+}
+function frame(ts) {
+ const dt = Math.min(.05, (ts - lastTs) / 1000 || 0); lastTs = ts;
+ if (playing) {
+  clock += dt;
+  if (clock >= nextBar) { bar(); nextBar = clock + .9; }
+  if (clock >= nextResearch) { research(Math.random() < .18); nextResearch = clock + 7 + Math.random() * 3; }
+  const speed = W * .32;
+  for (const p of packets) { p.t += dt; }
+  packets = packets.filter(p => { if (p.t * speed >= p.r.L) { p.done && p.done(); return false; } return true; });
+  for (const t of tags) t.life -= dt;
+  tags = tags.filter(t => t.life > 0);
+  $("#cBars").textContent = bars; $("#cHyp").textContent = hyp; $("#cAcc").textContent = acc;
+ }
+ const g = svg.querySelector("#pk"), tg = svg.querySelector("#tags");
+ if (g) {
+  const speed = W * .32;
+  g.innerHTML = packets.filter(p => p.t >= 0).map(p => { const d = p.t * speed, [x, y] = at(p.r, d), [tx, ty] = at(p.r, Math.max(0, d - 18));
+   return `<line x1="${tx.toFixed(1)}" y1="${ty.toFixed(1)}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="${COL[p.c]}" stroke-width="3" stroke-linecap="round" opacity=".45"/><circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="5" fill="${COL[p.c]}" stroke="var(--bg)" stroke-width="2"/>`; }).join("");
+  tg.innerHTML = tags.map(t => { const [x, y] = P(t.x, t.y - (1.6 - t.life) * .04); return `<text x="${x}" y="${y}" text-anchor="middle" style="fill:var(--muted);opacity:${Math.min(1, t.life).toFixed(2)}">${esc(t.text)}</text>`; }).join("");
+ }
+ requestAnimationFrame(frame);
+}
+if (reduce) { bar(); research(false); for (const p of packets) p.t = 0.5; }
+requestAnimationFrame(frame);
+$("#play").textContent = playing ? "Pause" : "Play"; $("#play").setAttribute("aria-pressed", String(playing));
+$("#play").addEventListener("click", () => { playing = !playing; $("#play").textContent = playing ? "Pause" : "Play"; $("#play").setAttribute("aria-pressed", String(playing)); });
+$("#burst").addEventListener("click", () => { if (!playing) { playing = true; $("#play").textContent = "Pause"; } research(false); });
+
+/* ---------- latency ruler (log scale, 1 ms .. 1 hour) ---------- */
+const RU = [["Score one bar (3 factors)", 1.2, 0], ["Bar in → orders out, median", 5.4, 0], ["Bar in → orders out, p99", 10.3, 0], ["Housekeeping after orders, median", 3.0, 0], ["Background research run", 15000, 1], ["Next 1-minute bar arrives", 60000, 1]];
+const lg = v => Math.log10(v) / Math.log10(3.6e6);
+$("#ruler").innerHTML = RU.map(([t, v, slow]) => { const w = Math.max(1.5, lg(v) * 100); const label = v >= 1000 ? (v >= 60000 ? v / 60000 + " min" : v / 1000 + " s") : v + " ms";
+ return `<div class="rrow"><span>${t}</span><div class="rbar"><span class="${slow ? "slow" : ""}" style="width:${w}%"></span><em style="left:calc(${Math.min(w, 82)}% + 8px)">${label}</em></div></div>`; }).join("");
+
+/* ---------- charts ---------- */
+function chart(el, draw) { const ro = new ResizeObserver(() => draw(el.clientWidth, el.clientHeight)); ro.observe(el); return ro; }
+function tipAt(el, html, x, y) { let t = el.querySelector(".tip"); if (!t) { t = document.createElement("div"); t.className = "tip"; el.append(t); } t.innerHTML = html; t.style.opacity = 1; const w = t.offsetWidth; t.style.left = Math.min(Math.max(0, x - w / 2), el.clientWidth - w) + "px"; t.style.top = Math.max(0, y - 52) + "px"; }
+function tipOff(el) { const t = el.querySelector(".tip"); if (t) t.style.opacity = 0; }
+
+// deflated Sharpe bar: Sharpe needed (annualised) for DSR >= 0.9 vs independent trials, T = 590 days
+const inv = p => { const a = [-39.6968302866538, 220.946098424521, -275.928510446969, 138.357751867269, -30.6647980661472, 2.50662827745924], b = [-54.4760987982241, 161.585836858041, -155.698979859887, 66.8013118877197, -13.2806815528857], c = [-.00778489400243029, -.322396458041136, -2.40075827716184, -2.54973253934373, 4.37466414146497, 2.93816398269878], d = [.00778469570904146, .32246712907004, 2.445134137143, 3.75440866190742];
+ const q = p < .02425 ? Math.sqrt(-2 * Math.log(p)) : p > .97575 ? Math.sqrt(-2 * Math.log(1 - p)) : null;
+ if (q === null) { const r = p - .5, s = r * r; return (((((a[0] * s + a[1]) * s + a[2]) * s + a[3]) * s + a[4]) * s + a[5]) * r / (((((b[0] * s + b[1]) * s + b[2]) * s + b[3]) * s + b[4]) * s + 1); }
+ const v = (((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5]) / ((((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1); return p < .5 ? v : -v; };
+const T = 590, G = .5772156649;
+const need = n => { const sd = Math.sqrt(1 / T); const sr0 = n <= 1 ? 0 : sd * ((1 - G) * inv(1 - 1 / n) + G * inv(1 - 1 / (n * Math.E))); return (sr0 + inv(.9) * Math.sqrt(1 / (T - 1))) * Math.sqrt(252); };
+const DS = [1, 2, 3, 5, 10, 20, 30, 50, 100, 200, 300, 500, 1000].map(n => [n, need(n)]);
+const dsrEl = $("#dsr");
+chart(dsrEl, (w, h) => {
+ const m = {l: 34, r: 14, t: 14, b: 28}, x = n => m.l + Math.log10(n) / 3 * (w - m.l - m.r), y = v => h - m.b - v / 3.6 * (h - m.t - m.b);
+ let s = `<svg role="img" aria-label="Validation Sharpe needed rises from ${DS[0][1].toFixed(1)} with one trial to ${DS[DS.length - 1][1].toFixed(1)} with 1,000">`;
+ for (const v of [0, 1, 2, 3]) s += `<line x1="${m.l}" x2="${w - m.r}" y1="${y(v)}" y2="${y(v)}" stroke="var(--grid)"/><text x="${m.l - 8}" y="${y(v) + 4}" text-anchor="end" class="el">${v}</text>`;
+ for (const n of (w < 360 ? [1, 10, 100, 1000] : [1, 10, 100, 1000])) s += `<text x="${x(n)}" y="${h - 8}" text-anchor="middle" class="el">${n.toLocaleString()}</text>`;
+ s += `<path d="${DS.map(([n, v], i) => (i ? "L" : "M") + x(n).toFixed(1) + "," + y(v).toFixed(1)).join("")}" fill="none" stroke="var(--s1)" stroke-width="2" stroke-linejoin="round"/>`;
+ const e = DS[DS.length - 1]; s += `<circle cx="${x(e[0])}" cy="${y(e[1])}" r="4.5" fill="var(--s1)" stroke="var(--bg)" stroke-width="2"/><text x="${x(e[0]) - 8}" y="${y(e[1]) - 10}" text-anchor="end">${e[1].toFixed(1)} after 1,000 ideas</text>`;
+ s += `<text x="${x(1) + 8}" y="${y(DS[0][1]) + 22}">${DS[0][1].toFixed(1)} for one idea</text><line id="dx" y1="${m.t}" y2="${h - m.b}" stroke="var(--muted)" opacity="0"/></svg>`;
+ dsrEl.innerHTML = s;
+ const sv = dsrEl.querySelector("svg"), cx = dsrEl.querySelector("#dx");
+ sv.onpointermove = ev => { const r = sv.getBoundingClientRect(), px = ev.clientX - r.left, n = Math.min(1000, Math.max(1, 10 ** ((px - m.l) / (w - m.l - m.r) * 3))); cx.setAttribute("x1", x(n)); cx.setAttribute("x2", x(n)); cx.setAttribute("opacity", 1);
+  tipAt(dsrEl, `<b>${need(n).toFixed(2)}</b> Sharpe needed · ${Math.round(n).toLocaleString()} trials`, x(n), y(need(n))); };
+ sv.onpointerleave = () => { cx.setAttribute("opacity", 0); tipOff(dsrEl); };
+});
+
+// equity curve (real data from the walk-forward replay) and the noise market (flat, never traded)
+const eqEl = $("#eq"), yr = d => +d.slice(0, 4) + (+d.slice(5, 7) - 1) / 12 + (+d.slice(8, 10)) / 365;
+const last = EQ[EQ.length - 1];
+$("#eqtab tbody").innerHTML = [["Period", `${EQ[0][0]} to ${last[0]}`], ["Trading days", "1,249"], ["Net Sharpe", "4.00"], ["Total return", "+97.3%"], ["Annual return", "13.8%"], ["Max drawdown", "−1.9%"], ["Pure-noise market", "never deployed: 0 trades"]].map(r => `<tr><td>${r[0]}</td><td>${r[1]}</td></tr>`).join("");
+chart(eqEl, (w, h) => {
+ const m = {l: 40, r: w < 520 ? 52 : 92, t: 16, b: 28}, x0 = yr(EQ[0][0]), x1 = yr(last[0]), x = d => m.l + (yr(d) - x0) / (x1 - x0) * (w - m.l - m.r), y = v => h - m.b - (v - .9) / 1.15 * (h - m.t - m.b);
+ let s = `<svg role="img" aria-label="Paper equity grows from 1.00 to ${last[1].toFixed(2)} over ${EQ[0][0].slice(0, 4)} to ${last[0].slice(0, 4)}; the noise market stays at 1.00">`;
+ for (const v of [1, 1.25, 1.5, 1.75, 2]) s += `<line x1="${m.l}" x2="${w - m.r}" y1="${y(v)}" y2="${y(v)}" stroke="var(--grid)"/><text x="${m.l - 8}" y="${y(v) + 4}" text-anchor="end" class="el">${v.toFixed(2)}</text>`;
+ for (let k = Math.ceil(x0); k <= x1; k++) { if (w < 520 && k % 2) continue; const px = m.l + (k - x0) / (x1 - x0) * (w - m.l - m.r); s += `<text x="${px}" y="${h - 8}" text-anchor="middle" class="el">${k}</text>`; }
+ const line = EQ.map(([d, v], i) => (i ? "L" : "M") + x(d).toFixed(1) + "," + y(v).toFixed(1)).join("");
+ s += `<path d="${line}L${x(last[0]).toFixed(1)},${y(.9)}L${m.l},${y(.9)}Z" fill="var(--s1)" opacity=".1"/>`;
+ s += `<line x1="${m.l}" x2="${x(last[0])}" y1="${y(1)}" y2="${y(1)}" stroke="var(--s2)" stroke-width="2"/>`;
+ s += `<path d="${line}" fill="none" stroke="var(--s1)" stroke-width="2" stroke-linejoin="round"/>`;
+ s += `<circle cx="${x(last[0])}" cy="${y(last[1])}" r="4.5" fill="var(--s1)" stroke="var(--bg)" stroke-width="2"/><text x="${x(last[0]) + 8}" y="${y(last[1]) + 4}">+${((last[1] - 1) * 100).toFixed(0)}%</text>`;
+ s += `<text x="${x(last[0]) + 8}" y="${y(1) + 4}">0 trades</text><line id="ex" y1="${m.t}" y2="${h - m.b}" stroke="var(--muted)" opacity="0"/></svg>`;
+ eqEl.innerHTML = s;
+ const sv = eqEl.querySelector("svg"), cx = eqEl.querySelector("#ex");
+ sv.onpointermove = ev => { const r = sv.getBoundingClientRect(), px = ev.clientX - r.left; let best = EQ[0];
+  for (const p of EQ) if (Math.abs(x(p[0]) - px) < Math.abs(x(best[0]) - px)) best = p;
+  cx.setAttribute("x1", x(best[0])); cx.setAttribute("x2", x(best[0])); cx.setAttribute("opacity", 1);
+  tipAt(eqEl, `<b>${best[1].toFixed(3)}</b> planted-signal market<br><b>1.000</b> noise market · ${best[0]}`, x(best[0]), y(best[1])); };
+ sv.onpointerleave = () => { cx.setAttribute("opacity", 0); tipOff(eqEl); };
+});
+
+// speed dumbbells, log scale (measured in this repository)
+const SP = [["300 stocks × 8 years", 90, 24.2], ["1,000 stocks × 10 years", 378, 96.1], ["3,000 stocks × 20 years", 3770, 687]];
+$("#sptab").innerHTML = SP.map(r => `<tr><td>${r[0]}</td><td>${r[1].toLocaleString()}</td><td>${r[2].toLocaleString()}</td></tr>`).join("");
+const spEl = $("#speed");
+chart(spEl, (w, h) => {
+ const narrow = w < 520, m = {l: narrow ? 10 : 170, r: narrow ? 70 : 90, t: narrow ? 28 : 12, b: 26}, lo = 10, hi = 10000, x = v => m.l + Math.log10(v / lo) / Math.log10(hi / lo) * (w - m.l - m.r), rh = (h - m.t - m.b) / SP.length;
+ let s = `<svg role="img" aria-label="Compiled kernels are 3.7 to 5.5 times faster than NumPy">`;
+ for (const v of [10, 100, 1000, 10000]) s += `<line x1="${x(v)}" x2="${x(v)}" y1="${m.t - 4}" y2="${h - m.b}" stroke="var(--grid)"/><text x="${x(v)}" y="${h - 8}" text-anchor="middle" class="el">${v >= 1000 ? v / 1000 + " s" : v + " ms"}</text>`;
+ SP.forEach(([t, a, b], i) => { const cy = m.t + rh * (i + .5) + (narrow ? 8 : 0);
+  s += narrow ? `<text x="${m.l}" y="${cy - 14}">${esc(t)}</text>` : `<text x="${m.l - 12}" y="${cy + 4}" text-anchor="end">${esc(t)}</text>`;
+  s += `<line x1="${x(b)}" x2="${x(a)}" y1="${cy}" y2="${cy}" stroke="var(--line)" stroke-width="3"/>`;
+  s += `<g class="dot" data-t="${esc(t)}" data-v="${a}" data-n="NumPy"><circle cx="${x(a)}" cy="${cy}" r="12" fill="transparent"/><circle cx="${x(a)}" cy="${cy}" r="6" fill="var(--s2)" stroke="var(--bg)" stroke-width="2"/></g>`;
+  s += `<g class="dot" data-t="${esc(t)}" data-v="${b}" data-n="compiled"><circle cx="${x(b)}" cy="${cy}" r="12" fill="transparent"/><circle cx="${x(b)}" cy="${cy}" r="6" fill="var(--s1)" stroke="var(--bg)" stroke-width="2"/></g>`;
+  s += `<text x="${x(a) + 12}" y="${cy + 4}">${(a / b).toFixed(1)}× faster</text>`; });
+ spEl.innerHTML = s + "</svg>";
+ spEl.querySelectorAll(".dot").forEach(g => { const c = g.querySelectorAll("circle")[1];
+  g.onpointerenter = () => tipAt(spEl, `<b>${(+g.dataset.v).toLocaleString()} ms</b> ${g.dataset.n} · ${esc(g.dataset.t)}`, +c.getAttribute("cx"), +c.getAttribute("cy"));
+  g.onpointerleave = () => tipOff(spEl); });
+});
+
+/* ---------- agents & commands ---------- */
+const AG = [["Researcher","evolves factor expressions and learns which operators work"],["LLM researcher","optional Claude agent proposing economically motivated factors"],["Evaluator","backtests on training data only, after costs"],["Critic","validates with a deflated Sharpe test; sole reader of validation data"],["Portfolio","combines the library into one book with turnover control"],["Meta","re-tunes the search from all bus traffic, with written reasons"],["Data","ingests bars, rejects stale or incomplete ones"],["Monitor","statistical decay tests, retirements, drawdown de-risking"],["Research director","decides when research runs; backs off when it finds nothing"],["Deployment","champion versus challenger; prunes or halts dead portfolios"],["Execution","orders for your OMS and a forward-only paper track record"]];
+$("#agents").innerHTML = AG.map(([a, b]) => `<div><b>${a}</b><p>${b}</p></div>`).join("");
+const CM = ["pip install -e \".[dev]\"\nalphaswarm bench", "alphaswarm realtime --replay --replay-start 1500 --speed 20", "alphaswarm realtime --config my.toml --inbox data/inbox", "alphaswarm autopilot --config examples/autopilot_replay.toml"];
+$("#cmds").innerHTML = CM.map((c, i) => `<div><pre><code>${esc(c)}</code></pre><button type="button" data-i="${i}">Copy</button></div>`).join("");
+$("#cmds").addEventListener("click", async e => { const b = e.target.closest("button"); if (!b) return; try { await navigator.clipboard.writeText(CM[b.dataset.i]); b.textContent = "Copied"; } catch { b.textContent = "Select text"; } setTimeout(() => b.textContent = "Copy", 1400); });
+}
+</script>
+</body>
+</html>
