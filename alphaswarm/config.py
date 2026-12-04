@@ -71,6 +71,7 @@ class CriticConfig:
     min_val_days: int = 60
     replace_margin: float = 0.25  # Sharpe improvement needed to replace a correlated factor
     max_library: int = 30
+    max_style_r2: float = 1.0  # reject factors whose returns are this much explained by known styles (1.0 = off)
 
 
 @dataclass

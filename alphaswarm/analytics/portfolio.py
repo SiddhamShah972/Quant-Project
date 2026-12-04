@@ -113,4 +113,12 @@ def book_weights(ev: Evaluator, bt: Backtester, spec: PortfolioSpec, overlay: bo
 
 def portfolio_run(ev: Evaluator, bt: Backtester, spec: PortfolioSpec) -> tuple[FactorRun, np.ndarray]:
     sig, w = book_weights(ev, bt, spec)
-    return bt.run(sig, weights=w), w
+    run = bt.run(sig, weights=w)
+    if bt.cfg.aum > 0:  # price the book's trades with market impact at the configured capital
+        from .attribution import impact_costs, impact_inputs
+
+        adv, sigma = impact_inputs(ev)
+        cost = impact_costs(w, adv, sigma, bt.cfg.aum, bt.cfg.cost_bps, bt.cfg.impact_coef)
+        run = FactorRun(run.pnl_gross, np.where(np.isfinite(run.pnl_gross), cost, np.nan), run.turnover, run.ic,
+                        run.coverage)
+    return run, w

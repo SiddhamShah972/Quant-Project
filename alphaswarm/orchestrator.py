@@ -24,6 +24,7 @@ from .agents.llm_researcher import LLMResearchAgent
 from .agents.meta import MetaAgent
 from .agents.portfolio import PortfolioAgent
 from .agents.researcher import ResearchAgent
+from .analytics.attribution import attribute, capacity_curve, ic_decay, style_returns
 from .analytics.backtest import Backtester, make_segments
 from .analytics.metrics import rowwise_corr, set_periods_per_year
 from .analytics.portfolio import PortfolioSpec, factor_signal, portfolio_run
@@ -323,8 +324,11 @@ class Swarm:
             if seg.test.stop - start < 60:
                 start = seg.test.start
             out["compare"][name] = {k: run.stats(slice(start, seg.test.stop))[k] for k in keys}
+        styles = style_returns(ev, bt)
+        insample = slice(seg.train.start, seg.validation.stop)
         for rec in self.kb.active_factors():
-            run = bt.run(factor_signal(ev, rec.expr))
+            sig = factor_signal(ev, rec.expr)
+            run = bt.run(sig)
             out["factors"].append(
                 {
                     "expr": rec.expr,
@@ -332,13 +336,20 @@ class Swarm:
                     "dsr": rec.dsr,
                     **{f"{name}": {k: run.stats(getattr(seg, name))[k] for k in keys}
                        for name in ("train", "validation", "test")},
+                    "styles": attribute(run.pnl_net, styles, insample),
+                    "decay": ic_decay(ectx, sig, np.asarray(ev.fields["returns"]), self.cfg.backtest.delay,
+                                      seg.validation),
                 }
             )
         if self.final_spec is not None:
             run, w = portfolio_run(ev, bt, self.final_spec)
+            b = self.cfg.backtest
             out["portfolio"] = {
                 "spec": self.final_spec.to_dict(),
                 **{name: {k: run.stats(getattr(seg, name))[k] for k in keys} for name in ("train", "validation", "test")},
+                "styles_test": attribute(run.pnl_net, styles, seg.test),
+                "styles_insample": attribute(run.pnl_net, styles, insample),
+                "capacity": capacity_curve(ev, w, run.pnl_gross, seg.test, b.cost_bps, b.impact_coef),
                 "equity": {
                     "dates": [str(d) for d in full.dates],
                     "net": [None if not np.isfinite(x) else float(x) for x in run.pnl_net],

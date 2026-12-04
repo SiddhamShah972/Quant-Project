@@ -16,6 +16,7 @@ cost_drag          transaction costs eat too much of the gross edge
 unstable           P&L concentrated in a few periods
 redundant          highly correlated with an existing, at-least-as-good factor
 insufficient_data  too few validation days
+style_clone        returns mostly explained by known styles (optional gate)
 =================  ============================================================
 """
 
@@ -131,6 +132,14 @@ class CriticAgent(Agent):
             c = abs(_corr(net[tv], other))
             if c > best_corr:
                 best_corr, corr_key = c, rec.key
+        style_r2 = float("nan")
+        if cfg.max_style_r2 < 1.0:  # is it just a known style (momentum, reversal, low vol, size, market)?
+            from ..analytics.attribution import attribute, style_returns
+
+            styles = style_returns(self.ctx.evaluator, self.ctx.backtester)
+            style_r2 = attribute(net, styles, tv).get("r2", float("nan"))
+            if np.isfinite(style_r2) and style_r2 > cfg.max_style_r2:
+                reasons.append("style_clone")
         replaces = None
         if best_corr > cfg.max_corr:
             incumbent = kb.library[corr_key]
@@ -156,6 +165,7 @@ class CriticAgent(Agent):
             "cost_drag": drag,
             "positive_quarter_frac": pos_frac,
             "validation_window": (val_start, val_end),
+            "style_r2": style_r2,
         }
 
     # ------------------------------------------------------------------

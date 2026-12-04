@@ -26,6 +26,8 @@ class BacktestConfig:
     neutralize: str = "sector"  # "none" | "market" | "sector"
     min_assets: int = 20  # skip days with fewer tradable names
     bars_per_year: float = 252  # annualisation: 252 for daily bars, 252*390 for 1-minute bars
+    impact_coef: float = 0.1  # square-root market impact coefficient (capacity analysis; aum > 0)
+    aum: float = 0.0  # capital: if > 0, portfolio backtests also charge market impact at this size
 
 
 @dataclass

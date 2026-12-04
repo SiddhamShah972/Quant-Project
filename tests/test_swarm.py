@@ -71,7 +71,8 @@ def test_agents_communicate_through_the_bus(planted_run):
 def test_report_and_artifacts(planted_run):
     sw, _, report = planted_run
     text = report.read_text()
-    for section in ("## Portfolio", "## Factor library", "## Self-improvement", "## Agent communication"):
+    for section in ("## Portfolio", "## Factor library", "## Self-improvement", "## Agent communication",
+                    "## Capacity", "## Style exposure and residual alpha", "## Alpha decay"):
         assert section in text
     assert (sw.state_dir / "summary.json").exists()
     assert (sw.state_dir / "portfolio_returns.csv").exists()
@@ -213,3 +214,13 @@ def test_release_frees_a_swarm_without_waiting_for_the_garbage_collector(tmp_pat
         assert ref_ev() is None, "the sub-expression cache must be freed immediately"
     finally:
         gc.enable()
+
+
+def test_style_clone_gate_rejects_known_styles(tmp_path):
+    cfg = small_cfg(tmp_path, rounds=3)
+    cfg.critic.max_style_r2 = 0.0  # every factor explains some variance with styles: all are clones
+    sw = Swarm(cfg)
+    sw.run()
+    assert sw.critic.decisions, "something should have been submitted"
+    assert all("style_clone" in d["reasons"] for d in sw.critic.decisions)
+    assert sw.kb.active_factors() == []

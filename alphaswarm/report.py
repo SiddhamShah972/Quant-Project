@@ -27,6 +27,60 @@ def _table(headers: list[str], rows: list[list[str]]) -> str:
     return "\n".join(out)
 
 
+def _money(x: float) -> str:
+    if not math.isfinite(x):
+        return "above the largest size tested"
+    return f"${x / 1e9:.1f}B" if x >= 1e9 else f"${x / 1e6:.0f}M"
+
+
+def _analytics_sections(w, holdout: dict) -> None:
+    p = holdout["portfolio"]
+    cap = p.get("capacity")
+    if cap and cap.get("curve"):
+        w("## Capacity (market impact)")
+        w("")
+        w(f"Trades re-priced with a square-root impact model (cost ≈ {cap['eta']} × daily volatility × √participation, "
+          f"plus {cap['fixed_bps']} bps), on the holdout segment. Without impact the net Sharpe is "
+          f"{_f(cap['no_impact_sharpe'])}; it halves at about **{_money(cap['capacity_aum'])}**.")
+        w("")
+        rows = [[_money(r["aum"]), _f(r["sharpe"]), _f(r["ann_return"], 1, True), _f(r["ann_cost"], 2, True)]
+                for r in cap["curve"]]
+        w(_table(["Capital", "Net Sharpe", "Ann. return", "Ann. cost"], rows))
+        w("")
+    st, si = p.get("styles_test") or {}, p.get("styles_insample") or {}
+    if "r2" in st or "r2" in si:
+        w("## Style exposure and residual alpha")
+        w("")
+        w("Returns regressed on long-short market, size, momentum (12-1), short-term reversal and low-volatility "
+          "portfolios built from the same data. Residual alpha is what the styles do not explain; t-statistics "
+          "use Newey-West errors.")
+        w("")
+        names = ("market", "size", "momentum", "reversal", "low_vol")
+        rows = []
+        for label, a in (("Portfolio, holdout", st), ("Portfolio, train + validation", si)):
+            if "r2" in a:
+                rows.append([label, _f(a["r2"]), _f(a["alpha_ann"], 1, True), _f(a["alpha_t"], 1)]
+                            + [_f(a["betas"].get(n), 2) for n in names])
+        for fac in holdout.get("factors", []):
+            a = fac.get("styles") or {}
+            if "r2" in a:
+                rows.append([f"`{fac['expr']}`", _f(a["r2"]), _f(a["alpha_ann"], 1, True), _f(a["alpha_t"], 1)]
+                            + [_f(a["betas"].get(n), 2) for n in names])
+        w(_table(["Series", "R²", "Residual alpha", "t", "Market", "Size", "Momentum", "Reversal", "Low vol"], rows))
+        w("")
+    decs = [(f["expr"], f.get("decay")) for f in holdout.get("factors", []) if f.get("decay")]
+    if decs:
+        lags = list(decs[0][1]["ic"])
+        w("## Alpha decay")
+        w("")
+        w("Rank IC of each factor against the return h bars after the first tradeable bar (validation segment). "
+          "A short half-life needs fast trading; a long one can be smoothed to save costs.")
+        w("")
+        rows = [[f"`{e}`"] + [_f(d["ic"][h], 4) for h in lags] + [_f(d["half_life"], 1)] for e, d in decs]
+        w(_table(["Factor"] + [f"h={h}" for h in lags] + ["Half-life (bars)"], rows))
+        w("")
+
+
 def _risk_text(rc) -> str:
     from .analytics.risk import risk_enabled
 
@@ -105,6 +159,9 @@ def write_report(swarm, holdout: dict | None, out_dir: str | Path | None = None)
             w(f"> **Warning:** the holdout has now been evaluated {views} times for this state directory. "
               "Every look leaks information; treat the test numbers as optimistic.")
             w("")
+
+    if holdout and holdout.get("portfolio"):
+        _analytics_sections(w, holdout)
 
     w("## Factor library")
     w("")
