@@ -195,3 +195,12 @@ def test_corporate_action_files_with_either_date_format_and_broken_lines(tmp_pat
     a = read_corporate_actions(tmp_path).set_index("ticker")
     assert a.loc["AAA", "ex_date"] == pd.Timestamp("2024-02-01") and a.loc["AAA", "factor"] == 0.5
     assert a.loc["BEML", "ex_date"] == pd.Timestamp("2025-11-03") and a.loc["BEML", "factor"] == 0.5
+
+
+def test_unrecorded_action_ratio_survives_a_distorted_opening():
+    from alphaswarm.data.nse import _clean_ratio
+
+    # real ex-dates missing from NSE's files; the ex-date opening comes from a special price-discovery session
+    assert _clean_ratio(489.95 / 1773.30, 441.05 / 1773.30) == 0.25, "360 ONE, 2 Mar 2023: opened 10% high"
+    assert _clean_ratio(566 / 2809.85, 532 / 2809.85) == 0.2, "Shriram Finance 1:5 split, not a bonus combination"
+    assert _clean_ratio(1934.8 / 3837.7, 1889.15 / 3837.7) == 0.5, "HAL 1:2 split"

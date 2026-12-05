@@ -129,7 +129,7 @@ def fetch_bhavcopies(start: dt.date, end: dt.date, folder: str | Path, pause: fl
         raise ValueError("end date is before start date")
     holidays_file = folder / "holidays.txt"
     known_holidays = set(holidays_file.read_text().split()) if holidays_file.exists() else set()
-    got, cached, holidays, n_req, stale, n_ca = [], 0, [], 0, 0, 0
+    got, cached, holidays, n_req, stale, n_ca, bad_files, bad_days = [], 0, [], 0, 0, 0, 0, []
 
     def actions(d):
         nonlocal n_req, n_ca
@@ -155,7 +155,7 @@ def fetch_bhavcopies(start: dt.date, end: dt.date, folder: str | Path, pause: fl
             actions(day)
             day += dt.timedelta(days=1)
             continue
-        found = False
+        found = unusable = False
         for url, name in srcs:
             if n_req:
                 time.sleep(pause)
@@ -164,8 +164,11 @@ def fetch_bhavcopies(start: dt.date, end: dt.date, folder: str | Path, pause: fl
             if data is None:
                 continue
             if not _looks_right(name, data):
-                raise FetchError(f"{name}: the archive returned something that is not a bhavcopy "
-                                 "(NSE may have changed its site); nothing was saved for this day")
+                # e.g. sec_bhavdata_full_08082022.csv is an Excel file: never saved; the next source is tried
+                log.warning("%s from the archive is not a bhavcopy: trying the next source for %s", name, day)
+                bad_files += 1
+                unusable = True
+                continue
             if not _is_for(day, name, data):
                 # holds another day's prices: a holiday (the archive repeats the last file) or a mislabelled
                 # file (sec_bhavdata_full_30092019 holds 27 June 2019). Try the next source; none = holiday
@@ -180,7 +183,9 @@ def fetch_bhavcopies(start: dt.date, end: dt.date, folder: str | Path, pause: fl
             break
         if found:
             actions(day)
-        if not found:
+        if not found and unusable:  # files exist but none is usable: not a holiday, retried on the next run
+            bad_days.append(day.isoformat())
+        elif not found:
             if not weekend:
                 holidays.append(day.isoformat())
             if day < today:  # today's file may simply not be published yet: try again next run
@@ -190,7 +195,8 @@ def fetch_bhavcopies(start: dt.date, end: dt.date, folder: str | Path, pause: fl
         day += dt.timedelta(days=1)
     holidays_file.write_text("\n".join(sorted(known_holidays)) + ("\n" if known_holidays else ""))
     return {"downloaded": len(got), "already_had": cached, "holidays": holidays, "requests": n_req,
-            "wrong_date_files": stale, "corporate_action_files": n_ca, "folder": str(folder)}
+            "wrong_date_files": stale, "corporate_action_files": n_ca, "unusable_files": bad_files,
+            "days_without_a_usable_file": bad_days, "folder": str(folder)}
 
 
 def fetch_corporate_actions(day: dt.date, folder: str | Path, opener=None, timeout: float = 30.0,

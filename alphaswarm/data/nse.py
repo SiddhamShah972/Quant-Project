@@ -68,7 +68,7 @@ def _frames(path: Path):
         yield path.name, pd.read_csv(path, dtype=str)
 
 
-def read_bhavcopy(path: str | Path, series: tuple[str, ...] = ("EQ",)):
+def read_bhavcopy(path: str | Path, series: tuple[str, ...] = ("EQ", "BE")):
     """Rows of one bhavcopy file (or ZIP) in canonical columns, restricted to ``series``."""
     import pandas as pd
 
@@ -182,15 +182,28 @@ def read_corporate_actions(folder: str | Path):
     return out.drop_duplicates(["ticker", "ex_date", "purpose"]).reset_index(drop=True)
 
 
-# price factors of common bonuses (b new for h held: h/(b+h)), splits (1/k) and consolidations (k)
-_CLEAN = np.array(sorted({h / (b + h) for b in range(1, 11) for h in range(1, 11)} | {1 / k for k in range(2, 11)}
-                         | {float(k) for k in range(2, 11)}))
+# price factors Indian companies actually use: face-value splits (Rs 10 -> 5, 2, 1; Rs 5 -> 2, 1; Rs 2 -> 1)
+# times bonuses (b new for h held: h/(b+h); 1:1, 2:1, ..., 1:2, 2:3, 3:2, ...), and consolidations
+_SPLITS = (1.0, 1 / 2, 1 / 2.5, 1 / 4, 1 / 5, 1 / 10)
+_BONUSES = (1.0, 1 / 2, 1 / 3, 1 / 4, 1 / 5, 1 / 6, 1 / 11, 2 / 3, 3 / 4, 4 / 5, 5 / 6, 10 / 11, 3 / 5, 2 / 5)
+_CLEAN = np.array(sorted({round(a * b, 10) for a in _SPLITS for b in _BONUSES} - {1.0} | {2.0, 5.0, 10.0}))
+_SIMPLE = np.round(np.array(sorted(set(_SPLITS) | set(_BONUSES) | {2.0, 5.0, 10.0})), 10)
 GAP = 0.6  # an overnight fall below 60% (or rise above 1/0.6) of the last close needs a corporate action
 
 
-def _clean_ratio(g: float, tol: float = 0.05) -> float | None:
-    i = int(np.argmin(np.abs(np.log(_CLEAN / g))))
-    return float(_CLEAN[i]) if abs(np.log(_CLEAN[i] / g)) < tol else None
+def _clean_ratio(g_open: float, g_close: float, tol: float = 0.1) -> float | None:
+    """The standard ratio behind an unrecorded action. The ex-date's open comes from a special price-discovery
+    session and can be off by 10% (360 ONE, 2 March 2023), so a ratio near the opening or the closing gap is a
+    candidate. A plain split or bonus is preferred to a combination, then the one leaving the smallest
+    close-to-close move."""
+    lr = np.log(_CLEAN)
+    near = (np.abs(lr - np.log(g_open)) < tol) | (np.abs(lr - np.log(g_close)) < tol)
+    if not near.any():
+        return None
+    cand = _CLEAN[near]
+    simple = cand[np.isin(np.round(cand, 10), _SIMPLE)]  # a plain split or bonus before a combination of both
+    cand = simple if simple.size else cand
+    return float(cand[np.argmin(np.abs(np.log(g_close / cand)))])
 
 
 def adjust_for_corporate_actions(df, actions=None):
@@ -242,9 +255,10 @@ def adjust_for_corporate_actions(df, actions=None):
     # safety net: gaps no recorded action explains
     with np.errstate(divide="ignore", invalid="ignore"):
         gap = (ref / (prev * factor)).to_numpy()
+        cgap = (df["close"] / (prev * factor)).to_numpy()
     for i in np.flatnonzero(consecutive & np.isfinite(gap) & ((gap < GAP) | (gap > 1 / GAP))):
         g = float(gap[i])
-        fac = _clean_ratio(g) or g
+        fac = _clean_ratio(g, float(cgap[i])) or g
         factor.iat[i] *= fac
         applied += 1
         log.warning("%s %s: %+.0f%% overnight gap with no corporate action in NSE's files: adjusted as x%.4f%s",
@@ -269,7 +283,7 @@ def read_sector_list(path: str | Path) -> dict[str, str]:
     return dict(zip(df["ticker"].str.strip(), df["sector"].str.strip()))
 
 
-def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ",), top: int = 0,
+def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), top: int = 0,
                min_days: int = 60, sectors: str | Path | None = None, actions: str | Path | None = None) -> dict:
     """Convert bhavcopy files into one long CSV for ``--data``. Returns a summary.
 

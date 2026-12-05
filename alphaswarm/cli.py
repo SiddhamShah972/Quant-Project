@@ -472,6 +472,9 @@ def cmd_fetch_nse(args) -> int:
     r = fetch_bhavcopies(start, end, files, pause=args.pause, progress=progress, actions_dir=actions)
     print(f"downloaded {r['downloaded']} day(s), already had {r['already_had']}, "
           f"{len(r['holidays'])} weekday holiday(s) or unpublished day(s)")
+    if r["days_without_a_usable_file"]:
+        print(f"WARNING: {len(r['days_without_a_usable_file'])} trading day(s) had no usable file in the archive "
+              f"(retried next run): {', '.join(r['days_without_a_usable_file'][:5])}")
     sectors = None
     if args.sectors:
         try:
@@ -699,7 +702,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("import-nse", help="convert NSE India bhavcopy files (CSV/ZIP) into a --data table")
     p.add_argument("paths", nargs="+", help="bhavcopy files or folders")
     p.add_argument("--out", default="data/nse.csv", help="output CSV (default: data/nse.csv)")
-    p.add_argument("--series", default="EQ", help="series to keep, comma-separated (default: EQ)")
+    p.add_argument("--series", default="EQ,BE", help="series to keep, comma-separated (default: EQ,BE: stocks move between them, e.g. into trade-for-trade BE for months)")
     p.add_argument("--top", type=int, default=0, help="keep only the N most traded stocks (0 = all)")
     p.add_argument("--min-days", type=int, default=60, help="drop stocks with fewer trading days")
     p.add_argument("--sectors", help="NSE index list with industries (e.g. ind_nifty500list.csv): "

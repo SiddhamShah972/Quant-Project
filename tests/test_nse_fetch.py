@@ -75,10 +75,16 @@ def test_download_skips_weekends_holidays_and_wrong_date_files(tmp_path, monkeyp
 def test_errors(tmp_path, monkeypatch):
     monkeypatch.setattr(nse_fetch.time, "sleep", lambda s: None)
     day = dt.date(2025, 11, 3)
-    html = FakeArchive({f"sec_bhavdata_full_{day:%d%m%Y}.csv": b"<html>maintenance</html>"})
-    with pytest.raises(FetchError, match="not a bhavcopy"):
-        fetch_bhavcopies(day, day, tmp_path / "a", opener=html)
+    html = FakeArchive({f"sec_bhavdata_full_{day:%d%m%Y}.csv": b"PK\x03\x04 an Excel file named .csv"})
+    r = fetch_bhavcopies(day, day, tmp_path / "a", opener=html)
     assert not list((tmp_path / "a").glob("*.csv")), "nothing saved"
+    assert r["days_without_a_usable_file"] == [day.isoformat()] and not r["holidays"], "not mistaken for a holiday"
+    assert day.isoformat() not in (tmp_path / "a" / "holidays.txt").read_text(), "retried on the next run"
+    old = dt.date(2022, 8, 8)  # the real case: the full file is Excel, the classic file is fine
+    arc = FakeArchive({f"sec_bhavdata_full_{old:%d%m%Y}.csv": b"PK\x03\x04 xlsx", "cm08AUG2022bhav.csv.zip":
+                       _classic_zip(old)})
+    r = fetch_bhavcopies(old, old, tmp_path / "e", opener=arc)
+    assert r["downloaded"] == 1 and r["unusable_files"] == 1 and (tmp_path / "e" / "cm08AUG2022bhav.csv.zip").exists()
     blocked = FakeArchive({f"sec_bhavdata_full_{day:%d%m%Y}.csv":
                            urllib.error.HTTPError("u", 403, "Forbidden", {}, None)})
     with pytest.raises(FetchError, match="403"):
