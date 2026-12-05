@@ -141,3 +141,63 @@ def test_autopilot_reconciles_and_measures_costs(tmp_path):
     finally:
         pilot.close()
     assert np.isfinite(s["effective_bps"])
+
+
+def test_fill_parser_edge_cases(tmp_path):
+    from alphaswarm.execution import FillFileError
+
+    f = tmp_path / "bom.csv"  # Excel writes a byte-order mark; headers in any case and spacing
+    f.write_bytes("﻿ Ticker , Shares ,PRICE,as_of,seq\nAAA,10,5,2025-01-02,7\n\nBBB,-3,2,,\n".encode())
+    fills, dropped = read_fills(f)
+    assert dropped == 0 and [(x["ticker"], x["as_of"], x["seq"]) for x in fills] == [
+        ("AAA", "2025-01-02", 7), ("BBB", None, None)]
+    for bad in ("ticker,shares,price\nAAA,1,2,3,4\n", "", "ticker,qty,price\nAAA,1,2\n"):
+        (tmp_path / "x.csv").write_text(bad)
+        with pytest.raises(FillFileError):
+            read_fills(tmp_path / "x.csv")
+    (tmp_path / "bin.csv").write_bytes(b"\xff\xfe\x00garbage\x9c")
+    with pytest.raises(FillFileError):
+        read_fills(tmp_path / "bin.csv")
+
+
+def test_read_targets_sees_every_new_order_file(tmp_path):
+    from alphaswarm.execution import read_targets
+
+    for seq in range(1, 6):  # rewritten many times within one clock tick, same sizes: never a stale answer
+        _outbox(tmp_path, seq=seq, targets=(("AAA", seq, 10.0),))
+        m, shares, _ = read_targets(tmp_path / "outbox")
+        assert m["seq"] == seq and shares == {"AAA": float(seq)}
+    m["seq"], shares["AAA"] = -1, -1.0  # callers may modify what they get without corrupting the cache
+    assert read_targets(tmp_path / "outbox")[0]["seq"] == 5
+
+
+def test_orders_flushed_after_the_decision_and_state_flushes_throttled(tmp_path, monkeypatch):
+    import os
+
+    from alphaswarm.data.synthetic import SyntheticConfig, generate_market
+    from alphaswarm.realtime import RealtimeEngine
+    from alphaswarm.streams import ReplayStream
+
+    m = generate_market(SyntheticConfig(n_assets=60, n_days=400, seed=3))
+    cfg = _cfg(tmp_path, slip=-1.0)  # no simulated broker
+    cfg.realtime.sync_seconds = 3600.0
+    eng = RealtimeEngine(cfg, history=m.slice(0, 340))
+    eng.state["research"]["every"] = 10**6
+    eng._schedule_research = lambda: None
+    eng._deploy("promoted", SPEC, "test")
+    import threading
+
+    synced = []  # (thread, path's fd) of every flush to disk
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(threading.current_thread().name), real_fsync(fd)))
+    main = threading.current_thread().name
+    during_bars = []
+    eng.run(ReplayStream(m, 340, stop=360),
+            progress=lambda info: during_bars.append(sum(t == main for t in synced)))
+    n_orders = sum(1 for b in eng.bar_log if b.get("orders"))
+    assert n_orders > 5
+    # after the first bar (which saves the knowledge base once) the engine itself never waits for the disk
+    assert during_bars[-1] == during_bars[0], "no flush on the engine's thread: state throttled, orders in background"
+    assert synced.count("alphaswarm-fsync") >= 2, "the order files are flushed, by the background thread"
+    assert sum(t == main for t in synced) > during_bars[-1], "closing the engine flushes the state"
+    assert (tmp_path / "outbox" / "latest_orders.json").exists()

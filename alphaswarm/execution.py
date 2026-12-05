@@ -54,16 +54,25 @@ FILL_FIELDS = ["file", "ticker", "shares", "price", "notional", "commission", "a
 
 def history_ref_price(dates: np.ndarray, close: np.ndarray, index: dict) -> Callable[[str | None, str], float | None]:
     """Decision price lookup: the close of ``ticker`` on the bar ``as_of`` (None if unknown)."""
+    rows: dict = {}  # as_of -> bar index (or None): one date parse per batch, not per fill
+
+    def row(as_of):
+        if as_of not in rows:
+            try:
+                ts = np.datetime64(str(as_of).replace(" ", "T")).astype(dates.dtype)
+            except ValueError:
+                rows[as_of] = None
+                return None
+            i = int(np.searchsorted(dates, ts, side="right")) - 1
+            rows[as_of] = i if i >= 0 and dates[i] == ts else None
+        return rows[as_of]
+
     def ref(as_of, ticker):
         j = index.get(ticker)
         if j is None or not as_of:
             return None
-        try:
-            ts = np.datetime64(str(as_of).replace(" ", "T")).astype(dates.dtype)
-        except ValueError:
-            return None
-        i = int(np.searchsorted(dates, ts, side="right")) - 1
-        if i < 0 or dates[i] != ts:
+        i = row(as_of)
+        if i is None:
             return None
         px = float(close[i, j])
         return px if np.isfinite(px) and px > 0 else None
@@ -75,42 +84,93 @@ class FillFileError(ValueError):
     pass
 
 
-def read_fills(path: Path) -> tuple[list[dict], int]:
-    """Parse one fill file. Returns (fills, rows dropped). Raises FillFileError if the file is unusable."""
-    import pandas as pd
+_SIDES = {"buy": 1.0, "b": 1.0, "sell": -1.0, "s": -1.0, "short": -1.0, "cover": 1.0}
 
+
+def _num(text) -> float:
+    """A number from a CSV cell; NaN if empty or not a number (like ``pd.to_numeric(errors="coerce")``)."""
     try:
-        df = pd.read_csv(path)
-    except Exception as exc:
+        return float(text)
+    except (TypeError, ValueError):
+        return float("nan")
+
+
+def read_fills(path: Path) -> tuple[list[dict], int]:
+    """Parse one fill file. Returns (fills, rows dropped). Raises FillFileError if the file is unusable.
+
+    The csv module, not pandas: a fill file arrives every bar and pandas costs ~10 ms per file.
+    """
+    try:
+        with open(path, newline="", encoding="utf-8-sig") as fh:
+            rows = list(csv.reader(fh))
+    except (OSError, UnicodeDecodeError, csv.Error) as exc:
         raise FillFileError(f"not a readable CSV: {type(exc).__name__}") from None
-    df.columns = [str(c).strip().lower() for c in df.columns]
-    if "ticker" not in df.columns or "price" not in df.columns:
+    if not rows:
+        raise FillFileError("not a readable CSV: empty file")
+    cols = {str(c).strip().lower(): k for k, c in enumerate(rows[0])}
+    if "ticker" not in cols or "price" not in cols:
         raise FillFileError("needs ticker and price columns")
-    if "shares" in df.columns:
-        shares = pd.to_numeric(df["shares"], errors="coerce")
-    elif {"side", "quantity"} <= set(df.columns):
-        side = df["side"].astype(str).str.strip().str.lower().map({"buy": 1.0, "b": 1.0, "sell": -1.0, "s": -1.0,
-                                                                   "short": -1.0, "cover": 1.0})
-        shares = side * pd.to_numeric(df["quantity"], errors="coerce").abs()
-    else:
+    if "shares" not in cols and not {"side", "quantity"} <= set(cols):
         raise FillFileError("needs a signed shares column, or side and quantity")
-    price = pd.to_numeric(df["price"], errors="coerce")
-    comm = pd.to_numeric(df["commission"], errors="coerce").fillna(0.0) if "commission" in df.columns else 0.0 * price
-    tickers = df["ticker"].astype(str).str.strip()
-    ok = tickers.map(safe_ticker) & np.isfinite(shares) & (shares != 0) & np.isfinite(price) & (price > 0)
-    ok &= np.isfinite(comm) & (comm >= 0)
-    out = []
-    for i in np.flatnonzero(ok.to_numpy()):
-        out.append({"ticker": tickers.iloc[i], "shares": float(shares.iloc[i]), "price": float(price.iloc[i]),
-                    "commission": float(comm.iloc[i]),
-                    "as_of": str(df["as_of"].iloc[i]) if "as_of" in df.columns and pd.notna(df["as_of"].iloc[i])
-                    else None,
-                    "seq": int(df["seq"].iloc[i]) if "seq" in df.columns and pd.notna(df["seq"].iloc[i]) else None})
-    return out, int((~ok).sum())
+    width = len(rows[0])
+
+    def cell(r, name):
+        k = cols.get(name)
+        return r[k].strip() if k is not None and k < len(r) else ""
+
+    out, dropped = [], 0
+    for r in rows[1:]:
+        if not r or all(not c.strip() for c in r):
+            continue  # blank line (pandas skips these too)
+        if len(r) > width:
+            raise FillFileError("not a readable CSV: a row has more fields than the header")
+        ticker = cell(r, "ticker")
+        if "shares" in cols:
+            shares = _num(cell(r, "shares"))
+        else:
+            shares = _SIDES.get(cell(r, "side").lower(), float("nan")) * abs(_num(cell(r, "quantity")))
+        price = _num(cell(r, "price"))
+        comm = _num(cell(r, "commission")) if "commission" in cols else 0.0
+        if comm != comm:  # NaN: no commission reported
+            comm = 0.0
+        if not (safe_ticker(ticker) and np.isfinite(shares) and shares != 0 and np.isfinite(price) and price > 0
+                and np.isfinite(comm) and comm >= 0):
+            dropped += 1
+            continue
+        seq = _num(cell(r, "seq"))
+        out.append({"ticker": ticker, "shares": shares, "price": price, "commission": comm,
+                    "as_of": cell(r, "as_of") or None, "seq": int(seq) if np.isfinite(seq) else None})
+    return out, dropped
+
+
+_TARGETS_CACHE: dict = {}
 
 
 def read_targets(outbox: Path) -> tuple[dict | None, dict[str, float], dict[str, float]]:
-    """(manifest, target shares, decision prices) of the latest orders."""
+    """(manifest, target shares, decision prices) of the latest orders.
+
+    Cached on the two files' identity, size and modification time: the broker, the fill
+    ingester and the reconciler all read the same orders in one bar.
+    """
+    try:
+        sig = tuple((st.st_ino, st.st_mtime_ns, st.st_size) for st in  # a replace makes a new file (new ino)
+                    ((outbox / "latest_orders.json").stat(), (outbox / "latest_targets.csv").stat()))
+    except OSError:
+        sig = None
+    key = str(outbox)
+    hit = _TARGETS_CACHE.get(key)
+    if sig is not None and hit is not None and hit[0] == sig:
+        m, sh, px = hit[1]
+        return dict(m), dict(sh), dict(px)
+    res = _read_targets(outbox)
+    if sig is not None and res[0] is not None:
+        _TARGETS_CACHE.clear()  # one outbox per process in practice: keep only the latest
+        _TARGETS_CACHE[key] = (sig, res)
+        return dict(res[0]), dict(res[1]), dict(res[2])
+    return res
+
+
+def _read_targets(outbox: Path) -> tuple[dict | None, dict[str, float], dict[str, float]]:
     try:
         manifest = json.loads((outbox / "latest_orders.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -145,6 +205,7 @@ class ExecutionTracker:
         self.dir = Path(cfg.fills_dir) if cfg.fills_dir else self.sd / "fills"
         self.dir.mkdir(parents=True, exist_ok=True)
         self.path = self.sd / "execution_state.json"
+        self._sync = fsutil.SyncThrottle(2.0)
         self.st = {"positions": {}, "fills": 0, "files": 0, "rejected_rows": 0, "notional": 0.0,
                    "slippage_x_notional": 0.0, "commission": 0.0, "last_as_of": None,
                    "recon": {"status": "no_fills", "streak": 0, "waiting": 0, "gross_diff": None, "names_off": 0},
@@ -324,8 +385,10 @@ class ExecutionTracker:
                 "files": self.st["files"], "rejected_rows": self.st["rejected_rows"],
                 "learning": bool(self.cfg.learn_costs)}
 
-    def save(self) -> None:
-        atomic_write_json(self.path, self.st, compact=True)
+    def save(self, durable: bool | None = None) -> None:
+        """Save the statistics; flushed to disk at most every couple of seconds unless ``durable``."""
+        atomic_write_json(self.path, self.st, compact=True,
+                          durable=self._sync.due() if durable is None else durable)
 
 
 def execution_section(ex: "ExecutionTracker | None", simulated: bool = False) -> list[str]:
@@ -402,5 +465,5 @@ class SimulatedBroker:
                 w.writeheader()
                 w.writerows(rows)
             fsutil.replace(tmp, self.dir / name)
-        atomic_write_json(self.path, self.st, compact=True)
+        atomic_write_json(self.path, self.st, compact=True, durable=False)  # a demo broker: no flush needed
         return len(rows)

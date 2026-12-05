@@ -443,6 +443,8 @@ class RealtimeEngine:
         self.alerts = Alerter(cfg.alerts, self.state_dir, "realtime")
         self._started = False
         self._checkpoint_failures = 0
+        self._sync = fsutil.SyncThrottle(cfg.realtime.sync_seconds)  # flushes of the per-bar state
+        self._flusher = fsutil.BackgroundSync()  # order files reach the disk without the engine waiting
         self.audit = None
         try:
             self.key = load_key(cfg.security)
@@ -735,7 +737,8 @@ class RealtimeEngine:
             manifest["pretrade"] = {"status": pre["status"], "binding": pre["binding"]}
         seq = int(self.state.get("orders_seq", 0)) + 1
         manifest = seal_manifest(manifest, out / "latest_targets.csv", self.key, seq)
-        atomic_write_json(out / "latest_orders.json", manifest, compact=True)
+        atomic_write_json(out / "latest_orders.json", manifest, compact=True, durable=False)
+        self._flusher.submit(out / "latest_targets.csv", out / "latest_orders.json")  # flushed off the hot path
         self.state["orders_seq"] = seq
         if self.audit is not None:
             self.audit.append("orders", {k: manifest.get(k) for k in _AUDITED_ORDER_KEYS})
@@ -868,10 +871,13 @@ class RealtimeEngine:
                 "p99": pct(self.latency, 99), "max": max(self.latency) if self.latency else float("nan"),
                 "housekeeping_p50": pct(self.housekeeping, 50), "housekeeping_p99": pct(self.housekeeping, 99)}
 
-    def checkpoint(self) -> None:
+    def checkpoint(self, durable: bool | None = None) -> None:
+        """Save the state. Flushed to disk every ``sync_seconds`` (and on close), not every bar."""
         self.state["latency_ms"] = self.latency_stats()
+        if durable is None:
+            durable = self._sync.due()
         try:
-            atomic_write_json(self.state_dir / "realtime_state.json", self.state, compact=True)
+            atomic_write_json(self.state_dir / "realtime_state.json", self.state, compact=True, durable=durable)
         except OSError as exc:
             # a save that fails (e.g. a file held open on Windows) must not stop trading: the next bar
             # saves again. Only a problem that persists stops the engine, rather than run without state.
@@ -921,10 +927,13 @@ class RealtimeEngine:
             if self._started:
                 self._event("engine_stopped", bars=self.state["bars"])
             self._kb_dirty = True
-            self.checkpoint()
+            self.checkpoint(durable=True)
+            if self.execution is not None:
+                self.execution.save(durable=True)
             write_realtime_report(self)
         finally:
             self.alerts.close()
+            self._flusher.close()
             if self._pool is not None:
                 self._pool.shutdown(wait=False, cancel_futures=True)
                 self._pool = None

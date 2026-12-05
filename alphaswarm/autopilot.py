@@ -217,6 +217,8 @@ class Autopilot:
         return done
 
     def close(self) -> None:
+        if getattr(self.p, "execution", None) is not None:
+            self.p.execution.save(durable=True)
         self.bus.close()
         if self.p.alerts is not None:
             self.p.alerts.close()

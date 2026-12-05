@@ -32,7 +32,8 @@ from .analytics.backtest import FactorRun, Segments
 __all__ = ["FactorRecord", "KnowledgeBase", "ResultStore", "atomic_write_json"]
 
 
-def atomic_write_json(path: Path, obj, compact: bool = False) -> None:
+def atomic_write_json(path: Path, obj, compact: bool = False, durable: bool = True) -> None:
+    """Write JSON so readers see the old or the new file, never half of one; ``durable`` also flushes it to disk."""
     path.parent.mkdir(parents=True, exist_ok=True)
     # json.dumps (not json.dump) so the C encoder is used: json.dump streams through
     # the pure-Python encoder and is ~10x slower, which matters on per-bar checkpoints
@@ -44,8 +45,9 @@ def atomic_write_json(path: Path, obj, compact: bool = False) -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(text)
-            fh.flush()
-            os.fsync(fh.fileno())
+            if durable:
+                fh.flush()
+                os.fsync(fh.fileno())
         fsutil.replace(tmp, path)  # retried on Windows while a reader holds the file
     except BaseException:
         if os.path.exists(tmp):

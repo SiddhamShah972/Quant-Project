@@ -153,11 +153,11 @@ def test_engine_keeps_trading_when_a_save_fails(tmp_path, monkeypatch):
     eng.state["research"]["every"] = 10**6
     real, n = rt.atomic_write_json, {"fails": 0}
 
-    def flaky(path, obj, compact=False):
+    def flaky(path, obj, compact=False, durable=True):
         if path.name == "realtime_state.json" and n["fails"] < 5:
             n["fails"] += 1
             raise PermissionError(13, "Access is denied")
-        real(path, obj, compact=compact)
+        real(path, obj, compact=compact, durable=durable)
 
     monkeypatch.setattr(rt, "atomic_write_json", flaky)
     infos = eng.run(ReplayStream(m, 380, stop=395))
@@ -214,3 +214,24 @@ def test_book_lock_uses_msvcrt_on_windows(tmp_path, monkeypatch):
     b.acquire()
     b.release()
     assert calls == [2, 2, 0, 2, 0] and not held
+
+
+def test_background_sync_flushes_coalesces_and_closes(tmp_path, monkeypatch):
+    import os
+
+    from alphaswarm import fsutil
+
+    done = []
+    real = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (time.sleep(0.01), done.append(fd), real(fd)))
+    files = [tmp_path / f"{i}.txt" for i in range(3)]
+    for f in files:
+        f.write_text("x")
+    bg = fsutil.BackgroundSync()
+    for _ in range(50):  # rewritten far faster than the disk flushes: coalesced, not queued 150 times
+        bg.submit(*files)
+    bg.flush()
+    assert 3 <= len(done) < 150
+    bg.submit(tmp_path / "missing.txt")  # a file that vanished is skipped, not an error
+    bg.close()
+    assert not bg._thread.is_alive()
