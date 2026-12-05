@@ -1,6 +1,23 @@
 # NSE India (cash equities, daily bhavcopy data).
 # Load with:  alphaswarm run --data data/nse.csv --config configs/nse.toml --state runs/nse
 
+[universe]
+# Point-in-time tradable set: each day uses only data up to that day.
+# Keep up to the 300 most liquid stocks by trailing 63-session (~1 quarter) average daily traded value,
+# requiring ~1 year of listing history (250 sessions) before a stock can be traded.
+top_n = 300
+adv_window = 63
+min_history = 250
+# Must be 0.0: the importer back-adjusts prices for splits and bonuses, so a stock that traded at Rs 40
+# before a later 1:5 split shows Rs 8 in the file. A price floor on adjusted prices would drop it from
+# the past universe because of a future split (look-ahead bias). Traded value (volume * close) is
+# unchanged by split adjustments (volume is scaled inversely), so min_dollar_volume below is safe and
+# already filters out illiquid penny stocks.
+min_price = 0.0
+# Minimum trailing average daily traded value in rupees: 5e7 = Rs 5 crore/day, enough liquidity to enter
+# and exit a long-only demat portfolio without excessive market impact or illiquid penny stocks.
+min_dollar_volume = 5e7
+
 [backtest]
 # about 248 trading sessions a year on NSE
 bars_per_year = 248

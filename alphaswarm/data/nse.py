@@ -15,6 +15,13 @@ every corporate action with its ex-date in the daily ``Bcddmmyy.csv`` file of it
 "PR" archive (``fetch-nse`` downloads them). Bonuses, splits and consolidations
 from those files scale the prices before each ex-date (``adj_close``), after a
 check that the action matches the prices.
+
+Point-in-time universe and delistings: ``import_nse`` keeps every stock that was
+ever in the daily top ``top`` by trailing average traded value (``volume * close``),
+using past sessions only, so the file stays small without leaking future winners
+into past dates. Stocks that later stopped trading (delisted, suspended or merged)
+keep their full history up to their last session; delisting returns are not
+modelled (``forward_returns`` is NaN after the last price).
 """
 
 from __future__ import annotations
@@ -26,6 +33,8 @@ import zipfile
 from pathlib import Path
 
 import numpy as np
+
+from .. import fsutil
 
 log = logging.getLogger(__name__)
 
@@ -285,15 +294,62 @@ def read_sector_list(path: str | Path) -> dict[str, str]:
     return dict(zip(df["ticker"].str.strip(), df["sector"].str.strip()))
 
 
+def _point_in_time_top(df, top: int, adv_window: int):
+    """Tickers ever among the daily ``top`` most traded, measured point-in-time.
+
+    Uses the exact same liquidity measure as :func:`alphaswarm.data.panel.universe_mask`:
+    trailing ``adv_window``-session average of ``volume * close`` (which is invariant to
+    split/bonus adjustment because the loader scales volume inversely with ``adj_close / close``),
+    counting missing or non-positive days as 0 and ranking only stocks that traded on day ``t``.
+    """
+    dv = (df["volume"] * df["close"]).where((df["volume"] > 0) & (df["close"] > 0), 0.0)
+    wide = df.assign(_dv=dv).pivot(index="date", columns="ticker", values="_dv").sort_index()
+    vals = wide.to_numpy(dtype=np.float64, copy=False)
+    active = np.isfinite(vals) & (vals > 0)
+    vals = np.where(active, vals, 0.0)
+    T, N = vals.shape
+    if top >= N:
+        return wide.columns
+    c = np.cumsum(vals, axis=0)
+    adv = c.copy()
+    if adv_window < T:
+        adv[adv_window:] -= c[:-adv_window]
+    adv /= np.minimum(np.arange(1, T + 1), adv_window)[:, None]
+    score = np.where(active, adv, -np.inf)
+    rank = np.argsort(np.argsort(-score, axis=1, kind="stable"), axis=1, kind="stable")
+    keep = (active & (rank < top)).any(axis=0)
+    return wide.columns[keep]
+
+
 def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), top: int = 0,
-               min_days: int = 60, sectors: str | Path | None = None, actions: str | Path | None = None) -> dict:
+               min_days: int = 20, adv_window: int = 63, sectors: str | Path | None = None,
+               actions: str | Path | None = None, universe_top_n: int = 0) -> dict:
     """Convert bhavcopy files into one long CSV for ``--data``. Returns a summary.
 
+    ``top``: keep every stock that was ever among the ``top`` most traded on any day,
+    measured point-in-time as trailing ``adv_window``-session average ``volume * close``
+    (0 = keep all stocks). Set ``top >= universe.top_n`` (or 0) so the pre-filter cannot
+    drop a stock the engine's point-in-time universe would have selected.
+    ``min_days``: drop junk tickers with fewer total sessions (default 20); rely on
+    ``universe.min_history`` for how much history a stock needs before it is traded.
+    Stocks that stopped trading (delisted, suspended, merged) keep their full history up
+    to their last session; delisting returns are not modelled.
     ``sectors``: an NSE index list with each stock's industry. Stocks that are not on
     it are kept (as "Other"): dropping them would keep only today's survivors, and
     backtests would look better than reality.
     """
     import pandas as pd
+
+    if top < 0:
+        raise ValueError(f"top must be >= 0, got {top}")
+    if min_days < 0:
+        raise ValueError(f"min_days must be >= 0, got {min_days}")
+    if adv_window < 1:
+        raise ValueError(f"adv_window must be >= 1, got {adv_window}")
+    if top and universe_top_n and top < universe_top_n:
+        log.warning("top=%d is smaller than universe.top_n=%d: the import pre-filter may drop stocks the "
+                    "point-in-time universe would have selected (use --top >= %d or --top 0)",
+                    top, universe_top_n, universe_top_n)
 
     files = _expand(paths)
     if not files:
@@ -313,13 +369,17 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
         df["_r"] = df["series"].str.upper().map(rank).fillna(len(rank))
         df = df.sort_values("_r").drop_duplicates(["date", "ticker"], keep="first").drop(columns=["_r", "series"])
     df = df.drop_duplicates(["date", "ticker"], keep="last")
+    # Point-in-time top runs before min_days so future sessions (which determine whether a late
+    # listing eventually clears min_days) cannot change earlier days' daily ranks.
+    if top and "volume" in df.columns:
+        liquid = _point_in_time_top(df, top=top, adv_window=adv_window)
+        df = df[df["ticker"].isin(liquid)]
+        if df.empty:
+            raise BhavcopyError("no stock had positive traded value")
     days = df.groupby("ticker")["date"].nunique()
     df = df[df["ticker"].isin(days[days >= min_days].index)]
     if df.empty:
         raise BhavcopyError(f"no stock has {min_days} days of data: download more days or lower --min-days")
-    if top and "turnover" in df.columns:  # the most liquid names: illiquid stocks cannot really be traded
-        liquid = df.groupby("ticker")["turnover"].median().nlargest(top).index
-        df = df[df["ticker"].isin(liquid)]
     acts = read_corporate_actions(actions) if actions else None
     if acts is None or acts.empty:
         log.warning("no corporate-action files: prices are NOT adjusted for splits and bonuses "
@@ -335,7 +395,9 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
     df = df[cols].sort_values(["date", "ticker"])
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(out, index=False, date_format="%Y-%m-%d")
+    tmp = out.parent / f".{out.name}.tmp"
+    df.to_csv(tmp, index=False, date_format="%Y-%m-%d")
+    fsutil.replace(tmp, out)
     return {"files": len(files), "skipped": bad, "rows": len(df), "stocks": int(df["ticker"].nunique()),
             "days": int(df["date"].nunique()), "first": str(df["date"].min().date()),
             "last": str(df["date"].max().date()), "adjustments": n_adj, "with_sector": n_sector, "out": str(out)}

@@ -449,6 +449,19 @@ def cmd_bench(args) -> int:
     return 0
 
 
+def _nse_universe_top_n(config_path: str | None = None) -> int:
+    """Read ``[universe].top_n`` from ``config_path`` (or ``configs/nse.toml`` if present) for pre-filter checks."""
+    if config_path:
+        return int(RunConfig.load(config_path).universe.top_n)
+    for candidate in (Path("configs/nse.toml"), Path(__file__).resolve().parent.parent / "configs" / "nse.toml"):
+        if candidate.is_file():
+            try:
+                return int(RunConfig.load(candidate).universe.top_n)
+            except (OSError, ValueError):
+                return 0
+    return 0
+
+
 def cmd_fetch_nse(args) -> int:
     import datetime as dt
 
@@ -484,7 +497,8 @@ def cmd_fetch_nse(args) -> int:
             print(f"sector list not downloaded ({exc}): continuing without sectors")
     if args.no_import:
         return 0
-    s = import_nse([files], args.out, top=args.top, min_days=args.min_days, sectors=sectors, actions=actions)
+    s = import_nse([files], args.out, top=args.top, min_days=args.min_days, adv_window=args.adv_window,
+                   sectors=sectors, actions=actions, universe_top_n=_nse_universe_top_n(args.config))
     print(f"built {s['out']}: {s['stocks']} stocks x {s['days']} days ({s['first']} to {s['last']}), "
           f"{s['adjustments']} split/bonus adjustments" + (f", {s['with_sector']} stocks with a sector"
                                                            if sectors else ""))
@@ -496,8 +510,9 @@ def cmd_import_nse(args) -> int:
     from .data.nse import import_nse
 
     series = tuple(x.strip().upper() for x in args.series.split(",") if x.strip())
-    r = import_nse(args.paths, args.out, series=series, top=args.top, min_days=args.min_days, sectors=args.sectors,
-                   actions=args.actions)
+    r = import_nse(args.paths, args.out, series=series, top=args.top, min_days=args.min_days,
+                   adv_window=args.adv_window, sectors=args.sectors, actions=args.actions,
+                   universe_top_n=_nse_universe_top_n(args.config))
     print(f"read {r['files']} file(s): {r['stocks']} stocks x {r['days']} days ({r['first']} to {r['last']}), "
           f"{r['rows']:,} rows")
     print(f"split/bonus adjustments applied: {r['adjustments']}")
@@ -691,8 +706,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--end", help="last date YYYY-MM-DD (default today)")
     p.add_argument("--dir", default="data/nse", help="where the downloaded files are kept (default data/nse)")
     p.add_argument("--out", default="data/nse.csv", help="the table built for --data (default data/nse.csv)")
-    p.add_argument("--top", type=int, default=500, help="keep the N most traded stocks (default 500, 0 = all)")
-    p.add_argument("--min-days", type=int, default=250, help="drop stocks with fewer trading days (default 250)")
+    p.add_argument("--top", type=int, default=500,
+                   help="keep every stock ever among the N most traded, measured point-in-time on trailing "
+                        "volume * close (default 500, 0 = all)")
+    p.add_argument("--min-days", type=int, default=20,
+                   help="drop junk tickers with fewer trading days in total (default 20; use [universe].min_history "
+                        "for tradability)")
+    p.add_argument("--adv-window", type=int, default=63,
+                   help="trailing sessions for the point-in-time --top pre-filter (default 63)")
+    p.add_argument("--config", help="TOML/JSON config whose [universe].top_n is checked against --top "
+                                    "(default: configs/nse.toml if present)")
     p.add_argument("--sectors", default="nifty500", help="index whose list gives industries (default nifty500; "
                                                          "'' to skip)")
     p.add_argument("--pause", type=float, default=0.6, help="seconds between requests to the archive")
@@ -703,8 +726,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("paths", nargs="+", help="bhavcopy files or folders")
     p.add_argument("--out", default="data/nse.csv", help="output CSV (default: data/nse.csv)")
     p.add_argument("--series", default="EQ,BE", help="series to keep, comma-separated (default: EQ,BE: stocks move between them, e.g. into trade-for-trade BE for months)")
-    p.add_argument("--top", type=int, default=0, help="keep only the N most traded stocks (0 = all)")
-    p.add_argument("--min-days", type=int, default=60, help="drop stocks with fewer trading days")
+    p.add_argument("--top", type=int, default=0,
+                   help="keep every stock ever among the N most traded, measured point-in-time on trailing "
+                        "volume * close (0 = all)")
+    p.add_argument("--min-days", type=int, default=20,
+                   help="drop junk tickers with fewer trading days in total (default 20; use [universe].min_history "
+                        "for tradability)")
+    p.add_argument("--adv-window", type=int, default=63,
+                   help="trailing sessions for the point-in-time --top pre-filter (default 63)")
+    p.add_argument("--config", help="TOML/JSON config whose [universe].top_n is checked against --top "
+                                    "(default: configs/nse.toml if present)")
     p.add_argument("--sectors", help="NSE index list with industries (e.g. ind_nifty500list.csv): "
                                      "stocks are then compared within their sector")
     p.add_argument("--actions", help="folder of NSE corporate-action files (Bcddmmyy.csv) for split/bonus "

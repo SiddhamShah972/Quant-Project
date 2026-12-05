@@ -43,18 +43,28 @@ def _full(day, rows):  # NSE pads headers and values with spaces
     return "\n".join(lines) + "\n"
 
 
-def _write_days(folder, prices, bonus_day=40, days=DAYS, writers=None):
+def _write_days(folder, prices, bonus_day=40, days=DAYS, writers=None, volumes=None):
     """One file per day, cycling through the three layouts; STK1 has a 1:1 bonus on ``bonus_day``."""
     folder.mkdir(parents=True, exist_ok=True)
     raw = {t: p.copy() for t, p in prices.items()}
-    raw["STK1"][bonus_day:] /= 2  # unadjusted prices halve on the ex-date
+    if "STK1" in raw and bonus_day is not None:
+        raw["STK1"][bonus_day:] /= 2  # unadjusted prices halve on the ex-date
     writers = writers or [_classic, _udiff, _full]
     for i, day in enumerate(days):
         rows = []
         for t, p in raw.items():
+            if np.isnan(p[i]):
+                continue
             c = round(float(p[i]), 2)
-            prev = round(float(p[i - 1]), 2) if i else c  # NSE's previous close is NOT adjusted on an ex-date
-            rows.append((t, "EQ", c, c, prev, 1000 + 10 * len(t)))
+            prev = round(float(p[i - 1]), 2) if i and np.isfinite(p[i - 1]) else c  # NSE prev close is unadjusted
+            if isinstance(volumes, dict):
+                v_spec = volumes[t]
+                v = int(v_spec[i]) if np.ndim(v_spec) else int(v_spec)
+            elif volumes is not None:
+                v = int(volumes)
+            else:
+                v = 1000 + 10 * len(t)
+            rows.append((t, "EQ", c, c, prev, v))
         rows.append(("JUNKBOND", "N1", 100, 100, 100, 5))  # other series are dropped
         text = writers[i % len(writers)](day, rows)
         if i % 10 == 0:
@@ -62,15 +72,16 @@ def _write_days(folder, prices, bonus_day=40, days=DAYS, writers=None):
                 z.writestr(f"day{i:03d}.csv", text)
         else:
             (folder / f"day{i:03d}.csv").write_text(text)
-    ex = days[bonus_day]
-    ca = folder.parent / "ca"
-    ca.mkdir(exist_ok=True)
-    (ca / f"Bc{days[bonus_day - 2]:%d%m%y}.csv").write_text(  # NSE's corporate-action file, listed in advance
-        "SERIES,SYMBOL,SECURITY,RECORD_DT,BC_STRT_DT,BC_END_DT,EX_DT,ND_STRT_DT,ND_END_DT,PURPOSE\n"
-        f"EQ,STK1,Stock One,{ex:%d/%m/%Y}, , ,{ex:%d/%m/%Y}, , ,BONUS 1:1   \n"
-        f"BE,STK1,Stock One,{ex:%d/%m/%Y}, , ,{ex:%d/%m/%Y}, , ,BONUS 1:1   \n"  # same action, other series
-        f"EQ,STK2,Stock Two,{ex:%d/%m/%Y}, , ,{ex:%d/%m/%Y}, , ,DIV - RS 4 PER SH\n"  # not a share-count change
-        f"EQ,STK3,Stock Three,{ex:%d/%m/%Y}, , ,{ex:%d/%m/%Y}, , ,FV SPLT FRM RS 10 TO RE 1\n")  # prices disagree
+    if bonus_day is not None and "STK1" in raw:
+        ex = days[bonus_day]
+        ca = folder.parent / "ca"
+        ca.mkdir(exist_ok=True)
+        (ca / f"Bc{days[bonus_day - 2]:%d%m%y}.csv").write_text(  # NSE's corporate-action file, listed in advance
+            "SERIES,SYMBOL,SECURITY,RECORD_DT,BC_STRT_DT,BC_END_DT,EX_DT,ND_STRT_DT,ND_END_DT,PURPOSE\n"
+            f"EQ,STK1,Stock One,{ex:%d/%m/%Y}, , ,{ex:%d/%m/%Y}, , ,BONUS 1:1   \n"
+            f"BE,STK1,Stock One,{ex:%d/%m/%Y}, , ,{ex:%d/%m/%Y}, , ,BONUS 1:1   \n"  # same action, other series
+            f"EQ,STK2,Stock Two,{ex:%d/%m/%Y}, , ,{ex:%d/%m/%Y}, , ,DIV - RS 4 PER SH\n"  # not a share-count change
+            f"EQ,STK3,Stock Three,{ex:%d/%m/%Y}, , ,{ex:%d/%m/%Y}, , ,FV SPLT FRM RS 10 TO RE 1\n")  # prices disagree
 
 
 def test_import_all_layouts_and_adjust_a_bonus(tmp_path):
@@ -97,9 +108,13 @@ def test_full_bhavcopy_keeps_delivery_and_average_price(tmp_path):
 
 
 def test_top_and_min_days_and_errors(tmp_path):
-    _write_days(tmp_path / "bhav", _prices(n=6))
+    prices = _prices(n=6)
+    # Distinct volumes by orders of magnitude so the daily top-3 ranking is unambiguous on every session.
+    vols = {t: 10 ** (j + 2) for j, t in enumerate(prices)}
+    _write_days(tmp_path / "bhav", prices, volumes=vols)
     r = import_nse([tmp_path / "bhav"], tmp_path / "o.csv", top=3)
     assert r["stocks"] == 3
+    assert set(load_table(tmp_path / "o.csv").assets) == {"STK3", "STK4", "STK5"}
     with pytest.raises(BhavcopyError):
         import_nse([tmp_path / "bhav"], tmp_path / "o.csv", min_days=500)
     (tmp_path / "x.csv").write_text("a,b\n1,2\n")
@@ -112,8 +127,10 @@ def test_top_and_min_days_and_errors(tmp_path):
 def test_cli_import_then_research(tmp_path, capsys):
     from alphaswarm.cli import main
 
-    days = pd.bdate_range("2022-01-03", periods=500)
-    _write_days(tmp_path / "bhav", _prices(n=30, days=days), days=days)
+    # Realistic NSE history/liquidity so configs/nse.toml's [universe] (min_history=250, min_dollar_volume=5e7)
+    # leaves enough tradable names during the training split.
+    days = pd.bdate_range("2022-01-03", periods=700)
+    _write_days(tmp_path / "bhav", _prices(n=80, days=days), days=days, volumes=1_500_000)
     assert main(["import-nse", str(tmp_path / "bhav"), "--out", str(tmp_path / "nse.csv"),
                  "--actions", str(tmp_path / "ca")]) == 0
     assert "split/bonus adjustments applied: 1" in capsys.readouterr().out
@@ -205,3 +222,179 @@ def test_unrecorded_action_ratio_survives_a_distorted_opening():
     assert _clean_ratio(489.95 / 1773.30, 441.05 / 1773.30) == 0.25, "360 ONE, 2 Mar 2023: opened 10% high"
     assert _clean_ratio(566 / 2809.85, 532 / 2809.85) == 0.2, "Shriram Finance 1:5 split, not a bonus combination"
     assert _clean_ratio(1934.8 / 3837.7, 1889.15 / 3837.7) == 0.5, "HAL 1:2 split"
+
+
+def test_rising_stock_kept_in_file_but_not_tradable_in_first_half(tmp_path):
+    from alphaswarm.data.panel import UniverseConfig, build_universe
+
+    days = pd.bdate_range("2023-01-02", periods=160)
+    half = len(days) // 2
+    rng = np.random.default_rng(11)
+    prices = {f"BIG{j}": 100 * np.exp(np.cumsum(rng.normal(0, 0.005, len(days)))) for j in range(7)}
+    prices["RISER"] = 100 * np.exp(np.cumsum(rng.normal(0, 0.005, len(days))))
+    vols = {f"BIG{j}": 1_000_000 + j * 50_000 for j in range(7)}
+    riser_v = np.empty(len(days), dtype=int)
+    riser_v[:half] = 1_000        # tiny in the first half (~Rs 1 lakh/day)
+    riser_v[half:] = 5_000_000    # huge in the second half (~Rs 50 crore/day)
+    vols["RISER"] = riser_v
+
+    _write_days(tmp_path / "bhav", prices, bonus_day=None, days=days, volumes=vols)
+    import_nse([tmp_path / "bhav"], tmp_path / "nse.csv", top=5, min_days=20, adv_window=20)
+
+    panel = load_table(tmp_path / "nse.csv")
+    assert "RISER" in panel.assets, "rising stock must be present in the imported file"
+    ucfg = UniverseConfig(top_n=5, adv_window=20, min_history=20, min_price=0.0, min_dollar_volume=5e7)
+    uni = build_universe(panel, ucfg)
+    j = list(panel.assets).index("RISER")
+    assert not uni[:half, j].any(), "rising stock must not be tradable in the first half"
+    assert uni[half + 20 :, j].all(), "rising stock becomes tradable once trailing liquidity catches up"
+
+
+def test_truncation_universe_mask_identical_with_future_split(tmp_path):
+    from alphaswarm.config import RunConfig
+    from alphaswarm.data.panel import UniverseConfig, build_universe
+
+    # Verify configs/nse.toml carries the expected point-in-time universe settings (min_price = 0.0).
+    nse_cfg = RunConfig.load("configs/nse.toml")
+    assert nse_cfg.universe.top_n == 300
+    assert nse_cfg.universe.adv_window == 63
+    assert nse_cfg.universe.min_history == 250
+    assert nse_cfg.universe.min_price == 0.0
+    assert nse_cfg.universe.min_dollar_volume == 5e7
+
+    days = pd.bdate_range("2023-01-02", periods=260)
+    cut = len(days) - 100  # 160 sessions before the cut; last 100 sessions removed in truncated run
+    split_day = cut + 50   # 1:5 split inside the last 100 days
+    rng = np.random.default_rng(23)
+
+    prices: dict[str, np.ndarray] = {}
+    vols: dict[str, np.ndarray | int] = {}
+    for j in range(7):
+        prices[f"BIG{j}"] = 100 * np.exp(np.cumsum(rng.normal(0, 0.005, len(days))))
+        vols[f"BIG{j}"] = 1_000_000 + j * 100_000
+    # Two stocks tiny before the cut, huge in the last 100 days
+    for j in range(2):
+        prices[f"LATE{j}"] = 100 * np.exp(np.cumsum(rng.normal(0, 0.005, len(days))))
+        v = np.full(len(days), 500, dtype=int)
+        v[cut:] = 5_000_000 + j * 100_000
+        vols[f"LATE{j}"] = v
+    # One stock large before the cut, tiny after
+    prices["FADE"] = 100 * np.exp(np.cumsum(rng.normal(0, 0.005, len(days))))
+    v_fade = np.full(len(days), 2_000_000, dtype=int)
+    v_fade[cut:] = 500
+    vols["FADE"] = v_fade
+    # One stock delisted before the cut
+    p_gone = 100 * np.exp(np.cumsum(rng.normal(0, 0.005, len(days))))
+    p_gone[100:] = np.nan
+    prices["GONE"] = p_gone
+    vols["GONE"] = 2_000_000
+    # One IPO starting 10 days before the cut (dropped by min_days=20 in cut, kept in full)
+    p_ipo = 100 * np.exp(np.cumsum(rng.normal(0, 0.005, len(days))))
+    p_ipo[: cut - 10] = np.nan
+    prices["IPO"] = p_ipo
+    vols["IPO"] = 3_000_000
+    # One stock trading around Rs 40 with a 1:5 split inside the last 100 days (back-adjusted to ~Rs 8)
+    p_splt = 40 * np.exp(np.cumsum(rng.normal(0, 0.004, len(days))))
+    p_splt[split_day:] /= 5.0
+    v_splt = np.full(len(days), 6_000_000, dtype=int)  # ~Rs 24 crore/day, comfortably inside top_n=5
+    v_splt[split_day:] *= 5
+    prices["SPLT"] = p_splt
+    vols["SPLT"] = v_splt
+
+    full_dir, cut_dir = tmp_path / "full", tmp_path / "cut"
+    _write_days(full_dir / "bhav", prices, bonus_day=None, days=days, volumes=vols)
+    ca_full = full_dir / "ca"
+    ca_full.mkdir(exist_ok=True)
+    ex = days[split_day]
+    (ca_full / f"Bc{days[split_day - 2]:%d%m%y}.csv").write_text(
+        "SERIES,SYMBOL,SECURITY,RECORD_DT,BC_STRT_DT,BC_END_DT,EX_DT,ND_STRT_DT,ND_END_DT,PURPOSE\n"
+        f"EQ,SPLT,Split Co,{ex:%d/%m/%Y}, , ,{ex:%d/%m/%Y}, , ,FV SPLT FRM RS 10 TO RS 2\n"
+    )
+
+    cut_prices = {t: p[:cut] for t, p in prices.items()}
+    cut_vols = {t: (v[:cut] if np.ndim(v) else v) for t, v in vols.items()}
+    _write_days(cut_dir / "bhav", cut_prices, bonus_day=None, days=days[:cut], volumes=cut_vols)
+    ca_cut = cut_dir / "ca"
+    ca_cut.mkdir(exist_ok=True)
+
+    r_full = import_nse([full_dir / "bhav"], tmp_path / "full.csv", top=8, min_days=20, adv_window=63, actions=ca_full)
+    r_cut = import_nse([cut_dir / "bhav"], tmp_path / "cut.csv", top=8, min_days=20, adv_window=63, actions=ca_cut)
+    assert r_full["adjustments"] == 1 and r_cut["adjustments"] == 0
+
+    panel_full = load_table(tmp_path / "full.csv")
+    panel_cut = load_table(tmp_path / "cut.csv")
+    assert {"LATE0", "LATE1", "IPO"} <= set(panel_full.assets)
+    assert not ({"LATE0", "LATE1", "IPO"} & set(panel_cut.assets))
+
+    # Confirm SPLT was actually back-adjusted below Rs 10 in the full panel (where min_price=10 would have failed).
+    j_splt_full = list(panel_full.assets).index("SPLT")
+    j_splt_cut = list(panel_cut.assets).index("SPLT")
+    assert np.nanmax(panel_full.close[:cut, j_splt_full]) < 10.0
+    assert np.nanmin(panel_cut.close[:cut, j_splt_cut]) > 30.0
+
+    ucfg = UniverseConfig(top_n=5, adv_window=63, min_history=40, min_price=0.0, min_dollar_volume=5e7)
+    uni_full = build_universe(panel_full, ucfg)
+    uni_cut = build_universe(panel_cut, ucfg)
+    assert uni_full[:cut, j_splt_full].any(), "SPLT must be tradable before the cut"
+
+    # For every single day before the cut, the tradable stock set must be identical.
+    for t in range(cut):
+        tradable_full = set(panel_full.assets[uni_full[t]])
+        tradable_cut = set(panel_cut.assets[uni_cut[t]])
+        assert tradable_full == tradable_cut, f"universe differed on day {t}: {tradable_full ^ tradable_cut}"
+
+
+def test_delisted_stock_keeps_history_and_nan_forward_returns(tmp_path):
+    from alphaswarm.data.panel import UniverseConfig, build_universe
+
+    days = pd.bdate_range("2023-01-02", periods=100)
+    stop = 50
+    rng = np.random.default_rng(31)
+    prices = {f"ALIVE{j}": 100 * np.exp(np.cumsum(rng.normal(0, 0.005, len(days)))) for j in range(4)}
+    p_del = 100 * np.exp(np.cumsum(rng.normal(0, 0.005, len(days))))
+    p_del[stop:] = np.nan
+    prices["DELIST"] = p_del
+    vols = {t: 1_000_000 for t in prices}
+    vols["DELIST"] = 2_000_000
+
+    _write_days(tmp_path / "bhav", prices, bonus_day=None, days=days, volumes=vols)
+    import_nse([tmp_path / "bhav"], tmp_path / "nse.csv", top=3, min_days=20, adv_window=20)
+
+    out_df = pd.read_csv(tmp_path / "nse.csv")
+    del_rows = out_df[out_df["ticker"] == "DELIST"]
+    assert len(del_rows) == stop, "delisted stock keeps all sessions up to its last trading day"
+    assert del_rows["date"].max() == str(days[stop - 1].date())
+
+    panel = load_table(tmp_path / "nse.csv")
+    j = list(panel.assets).index("DELIST")
+    assert np.isfinite(panel.close[:stop, j]).all()
+    assert np.isnan(panel.close[stop:, j]).all()
+    fwd = panel.forward_returns(delay=1)
+    assert np.isfinite(fwd[stop - 3, j])          # last tradable close-to-close return is days[stop-2] -> days[stop-1]
+    assert np.isnan(fwd[stop - 2 :, j]).all()     # after last price, forward_returns is NaN
+    uni = build_universe(panel, UniverseConfig(top_n=3, adv_window=20, min_history=20, min_price=0.0))
+    assert uni[20:stop, j].all()
+    assert not uni[stop:, j].any()
+
+
+def test_warns_when_top_smaller_than_universe_top_n(tmp_path, caplog):
+    from alphaswarm.cli import main
+
+    prices = _prices(n=6)
+    vols = {t: 10 ** (j + 2) for j, t in enumerate(prices)}
+    _write_days(tmp_path / "bhav", prices, volumes=vols)
+
+    with caplog.at_level("WARNING"):
+        import_nse([tmp_path / "bhav"], tmp_path / "o.csv", top=2, universe_top_n=5)
+    assert "smaller than universe.top_n=5" in caplog.text
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        import_nse([tmp_path / "bhav"], tmp_path / "o.csv", top=5, universe_top_n=5)
+        import_nse([tmp_path / "bhav"], tmp_path / "o.csv", top=0, universe_top_n=5)
+    assert "smaller than universe.top_n" not in caplog.text
+
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert main(["import-nse", str(tmp_path / "bhav"), "--out", str(tmp_path / "cli.csv"), "--top", "2"]) == 0
+    assert "smaller than universe.top_n=300" in caplog.text
