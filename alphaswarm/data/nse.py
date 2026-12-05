@@ -134,9 +134,27 @@ def adjust_for_corporate_actions(df, tolerance: float = 0.011):
     return df, n
 
 
+def read_sector_list(path: str | Path) -> dict[str, str]:
+    """Ticker -> sector from an NSE index list (e.g. ``ind_nifty500list.csv``: Symbol, Industry, ...)."""
+    import pandas as pd
+
+    from .loaders import _normalise_columns
+
+    df = _normalise_columns(pd.read_csv(path, dtype=str))
+    if not {"ticker", "sector"} <= set(df.columns):
+        raise BhavcopyError(f"{Path(path).name}: needs Symbol and Industry (or ticker and sector) columns")
+    df = df.dropna(subset=["ticker", "sector"])
+    return dict(zip(df["ticker"].str.strip(), df["sector"].str.strip()))
+
+
 def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ",), top: int = 0,
-               min_days: int = 60) -> dict:
-    """Convert bhavcopy files into one long CSV for ``--data``. Returns a summary."""
+               min_days: int = 60, sectors: str | Path | None = None) -> dict:
+    """Convert bhavcopy files into one long CSV for ``--data``. Returns a summary.
+
+    ``sectors``: an NSE index list with each stock's industry. Stocks that are not on
+    it are kept (as "Other"): dropping them would keep only today's survivors, and
+    backtests would look better than reality.
+    """
     import pandas as pd
 
     files = _expand(paths)
@@ -165,12 +183,17 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ",), top: i
         liquid = df.groupby("ticker")["turnover"].median().nlargest(top).index
         df = df[df["ticker"].isin(liquid)]
     df, n_adj = adjust_for_corporate_actions(df)
+    n_sector = 0
+    if sectors:
+        smap = read_sector_list(sectors)
+        df["sector"] = df["ticker"].map(smap).fillna("Other")
+        n_sector = int(df.loc[df["sector"] != "Other", "ticker"].nunique())
     cols = [c for c in ("date", "ticker", "open", "high", "low", "close", "adj_close", "volume", "vwap",
-                        "delivery_pct") if c in df.columns]
+                        "delivery_pct", "sector") if c in df.columns]
     df = df[cols].sort_values(["date", "ticker"])
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
     df.to_csv(out, index=False, date_format="%Y-%m-%d")
     return {"files": len(files), "skipped": bad, "rows": len(df), "stocks": int(df["ticker"].nunique()),
             "days": int(df["date"].nunique()), "first": str(df["date"].min().date()),
-            "last": str(df["date"].max().date()), "adjustments": n_adj, "out": str(out)}
+            "last": str(df["date"].max().date()), "adjustments": n_adj, "with_sector": n_sector, "out": str(out)}

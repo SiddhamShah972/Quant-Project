@@ -110,3 +110,19 @@ def test_cli_import_then_research(tmp_path, capsys):
     assert "split/bonus adjustments applied: 1" in capsys.readouterr().out
     assert main(["run", "--data", str(tmp_path / "nse.csv"), "--config", "configs/nse.toml", "--state",
                  str(tmp_path / "st"), "--rounds", "1", "--quiet"]) == 0
+
+
+def test_sector_list_is_attached_without_dropping_stocks(tmp_path):
+    _write_days(tmp_path / "bhav", _prices(n=6))
+    (tmp_path / "ind_nifty500list.csv").write_text(  # NSE's own index-list layout
+        "Company Name,Industry,Symbol,Series,ISIN Code\nMahindra,Automobile,M&M,EQ,INE1\n"
+        "Stock One,Financial Services,STK1,EQ,INE2\nStock Two,Financial Services,STK2,EQ,INE3\n")
+    r = import_nse([tmp_path / "bhav"], tmp_path / "nse.csv", sectors=tmp_path / "ind_nifty500list.csv")
+    assert r["stocks"] == 6 and r["with_sector"] == 3, "stocks off today's list are kept (no survivorship bias)"
+    panel = load_table(tmp_path / "nse.csv")
+    assert set(panel.group_names) == {"Automobile", "Financial Services", "Other"}
+    g = dict(zip(panel.assets, panel.groups))
+    assert g["STK1"] == g["STK2"] != g["M&M"]
+    (tmp_path / "bad.csv").write_text("a,b\n1,2\n")
+    with pytest.raises(BhavcopyError):
+        import_nse([tmp_path / "bhav"], tmp_path / "nse.csv", sectors=tmp_path / "bad.csv")
