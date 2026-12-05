@@ -14,13 +14,13 @@ from __future__ import annotations
 
 import logging
 import queue
-import shutil
 import time
 from pathlib import Path
 from typing import Callable, Iterator
 
 import numpy as np
 
+from . import fsutil
 from .data.panel import MarketPanel
 
 __all__ = ["ReplayStream", "DirectoryStream", "QueueStream"]
@@ -124,7 +124,7 @@ class DirectoryStream:
     def _reject(self, f: Path, why: str) -> None:
         dest = self.inbox / "rejected"
         dest.mkdir(exist_ok=True)
-        shutil.move(str(f), dest / f.name)
+        fsutil.move(f, dest / f.name)
         self._status("bar_rejected", file=f.name, error=why[:300])
 
     def __iter__(self):
@@ -159,7 +159,7 @@ class DirectoryStream:
                     time.sleep(self.poll)  # maybe still being written: try again next poll
                     break
                 self._failing.pop(f.name, None)
-                shutil.move(str(f), self.inbox / "processed" / f.name)
+                fsutil.move(f, self.inbox / "processed" / f.name)
                 now = time.monotonic()
                 if stale:
                     self._status("feed_resumed", seconds=round(now - idle_since, 1))

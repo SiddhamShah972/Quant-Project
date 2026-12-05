@@ -34,12 +34,12 @@ from __future__ import annotations
 import csv
 import json
 import logging
-import shutil
 from pathlib import Path
 from typing import Callable
 
 import numpy as np
 
+from . import fsutil
 from .config import ExecutionConfig
 from .data.loaders import safe_ticker
 from .memory import atomic_write_json
@@ -170,7 +170,7 @@ class ExecutionTracker:
 
     def _move(self, f: Path, sub: str) -> None:
         (self.dir / sub).mkdir(exist_ok=True)
-        shutil.move(str(f), self.dir / sub / f.name)
+        fsutil.move(f, self.dir / sub / f.name)
 
     def ingest(self, ref_price: Callable[[str | None, str], float | None] | None = None,
                default_as_of: str | None = None) -> list[dict]:
@@ -401,6 +401,6 @@ class SimulatedBroker:
                 w = csv.DictWriter(fh, fieldnames=["ticker", "shares", "price", "commission", "as_of", "seq"])
                 w.writeheader()
                 w.writerows(rows)
-            tmp.replace(self.dir / name)
+            fsutil.replace(tmp, self.dir / name)
         atomic_write_json(self.path, self.st, compact=True)
         return len(rows)

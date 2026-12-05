@@ -24,7 +24,6 @@ import gc
 import json
 import logging
 import math
-import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -43,6 +42,7 @@ from ..feeds import Feed, FeedExhausted
 from ..live import build_stack, health_table, spec_weights
 from ..memory import KnowledgeBase, atomic_write_json
 from ..pretrade import apply_limits, kill_status, trailing_adv
+from .. import fsutil
 from ..execution import history_ref_price, read_targets
 from ..security import seal_manifest, spec_digest
 
@@ -713,10 +713,11 @@ class ExecutionAgent(PipelineAgent):
         out = p.state_dir / "outbox"
         out.mkdir(parents=True, exist_ok=True)
         date = p.last_date
-        df.to_csv(out / f"targets_{date}.csv", index=False)
+        dated = f"targets_{fsutil.safe_filename(date)}.csv"  # intraday timestamps contain ':'
+        df.to_csv(out / dated, index=False)
         tmp = out / ".latest_targets.csv.tmp"
         df.to_csv(tmp, index=False)
-        os.replace(tmp, out / "latest_targets.csv")  # an OMS never reads a half-written file
+        fsutil.replace(tmp, out / "latest_targets.csv")  # an OMS never reads a half-written file
         manifest = {
             "as_of": date,
             "execute": "next close" if p.cfg.backtest.delay >= 1 else "this close",
@@ -728,7 +729,7 @@ class ExecutionAgent(PipelineAgent):
             "n_long": int((row > 0).sum()),
             "n_short": int((row < 0).sum()),
             "turnover_vs_held": float(np.abs(row - prev_row).sum()),
-            "file": f"targets_{date}.csv",
+            "file": dated,
             "pretrade": {"status": pre["status"], "binding": pre["binding"]},
         }
         seq = int(p.state.get("orders_seq", 0)) + 1

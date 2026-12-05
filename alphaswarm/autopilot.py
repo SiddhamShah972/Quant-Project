@@ -63,15 +63,21 @@ class _Lock:
         self.path = path
         self.fh = None
 
+    _WIN_OFFSET = 1 << 20  # msvcrt locks a byte range: lock one byte past the PID text
+
     def acquire(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.fh = open(self.path, "a+")
         try:
-            import fcntl
+            try:
+                import fcntl
+            except ImportError:  # Windows
+                import msvcrt
 
-            fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except ImportError:  # pragma: no cover - non-POSIX: best effort only
-            pass
+                self.fh.seek(self._WIN_OFFSET)
+                msvcrt.locking(self.fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(self.fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             self.fh.close()
             self.fh = None
@@ -84,11 +90,17 @@ class _Lock:
     def release(self) -> None:
         if self.fh:
             try:
-                import fcntl
+                try:
+                    import fcntl
+                except ImportError:  # Windows
+                    import msvcrt
 
-                fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
-            except ImportError:  # pragma: no cover
-                pass
+                    self.fh.seek(self._WIN_OFFSET)
+                    msvcrt.locking(self.fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(self.fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass  # closing the file drops the lock anyway
             self.fh.close()
             self.fh = None
 

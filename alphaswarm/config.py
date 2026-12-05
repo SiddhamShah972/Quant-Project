@@ -115,7 +115,8 @@ class AlertsConfig:
                      "rerisk", "research_failed", "execution_error", "agent_error", "engine_error",
                      "engine_started", "engine_stopped", "limits_binding", "feed_stale", "feed_resumed",
                      "bar_rejected", "incomplete_bar", "reconciliation_break", "reconciliation_ok",
-                     "fills_overdue", "fills_rejected", "cost_model_updated")
+                     "fills_overdue", "fills_rejected", "cost_model_updated", "checkpoint_failed",
+                     "orders_failed")
     min_interval_seconds: float = 300.0  # per event kind: at most one alert in this many seconds
     timeout_seconds: float = 5.0
     retries: int = 2

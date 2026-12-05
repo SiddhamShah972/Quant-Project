@@ -33,6 +33,7 @@ from typing import Callable, Iterable
 
 import numpy as np
 
+from . import fsutil
 from .alerts import Alerter
 from .agents.operations import _AUDITED_ORDER_KEYS, TRACK_FIELDS, decide_deployment, format_track_row, live_stats, prune_or_keep, read_track_record
 from .analytics.backtest import BacktestConfig, borrow_cost
@@ -441,6 +442,7 @@ class RealtimeEngine:
         self._lock.acquire()
         self.alerts = Alerter(cfg.alerts, self.state_dir, "realtime")
         self._started = False
+        self._checkpoint_failures = 0
         self.audit = None
         try:
             self.key = load_key(cfg.security)
@@ -567,7 +569,12 @@ class RealtimeEngine:
         realized = self._realize()
         target = self._decide()
         w, pre = self._pretrade(target)
-        orders = self._orders(w, pre)
+        try:
+            orders = self._orders(w, pre)
+        except OSError as exc:  # e.g. the OMS holding the order file open on Windows: retried next bar
+            log.error("could not write orders: %s", exc)
+            self._event("orders_failed", error=f"{type(exc).__name__}: {exc}")
+            orders = None
         self._book_sent()
         decision_ms = 1000 * (time.perf_counter() - t0)
         self.latency.append(decision_ms)
@@ -718,7 +725,7 @@ class RealtimeEngine:
             wr.writerow(["ticker", "weight", "target_value", "target_shares", "last_close"])
             for j in np.flatnonzero(nz):
                 wr.writerow([self.hist.assets[j], f"{w[j]:.8f}", f"{cap * w[j]:.2f}", int(shares[j]), f"{close[j]:.6g}"])
-        os.replace(tmp, out / "latest_targets.csv")
+        fsutil.replace(tmp, out / "latest_targets.csv")
         manifest = {"as_of": str(self.hist.last_ts), "portfolio_version": self.version(),
                     "execute": f"after {self.delay} bar(s)" if self.delay else "now",
                     "gross": float(np.abs(w).sum()), "net": float(w.sum()), "n_long": int((w > 0).sum()),
@@ -863,7 +870,21 @@ class RealtimeEngine:
 
     def checkpoint(self) -> None:
         self.state["latency_ms"] = self.latency_stats()
-        atomic_write_json(self.state_dir / "realtime_state.json", self.state, compact=True)
+        try:
+            atomic_write_json(self.state_dir / "realtime_state.json", self.state, compact=True)
+        except OSError as exc:
+            # a save that fails (e.g. a file held open on Windows) must not stop trading: the next bar
+            # saves again. Only a problem that persists stops the engine, rather than run without state.
+            self._checkpoint_failures += 1
+            log.warning("checkpoint failed (%d in a row): %s", self._checkpoint_failures, exc)
+            if self._checkpoint_failures == 1:
+                self._event("checkpoint_failed", error=f"{type(exc).__name__}: {exc}")
+            if self._checkpoint_failures >= 100:
+                raise
+            return
+        if self._checkpoint_failures:
+            self._event("checkpoint_recovered", failed=self._checkpoint_failures)
+            self._checkpoint_failures = 0
         if self._kb_dirty:
             self.kb.save()
             self._kb_dirty = False

@@ -106,3 +106,111 @@ def test_alert_worker_survives_a_close_that_times_out(tmp_path, monkeypatch):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+# ---------------------------------------------------------------------------
+# Windows: files held open by readers (dashboard, OMS, antivirus)
+# ---------------------------------------------------------------------------
+
+
+def test_replace_waits_out_a_brief_windows_lock(tmp_path, monkeypatch):
+    import os
+
+    from alphaswarm import fsutil
+    from alphaswarm.memory import atomic_write_json
+
+    monkeypatch.setattr(fsutil, "_WINDOWS", True)
+    real, calls = os.replace, []
+
+    def locked_twice(src, dst):
+        calls.append(dst)
+        if len(calls) <= 2:
+            raise PermissionError(13, "Access is denied")
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", locked_twice)
+    atomic_write_json(tmp_path / "state.json", {"a": 1})
+    assert json.loads((tmp_path / "state.json").read_text()) == {"a": 1} and len(calls) == 3
+    assert not list(tmp_path.glob("*.tmp")), "no temporary files left behind"
+
+    monkeypatch.setattr(fsutil, "TIMEOUT", 0.05)
+    monkeypatch.setattr(os, "replace", lambda s, d: (_ for _ in ()).throw(PermissionError(13, "Access is denied")))
+    with pytest.raises(PermissionError):
+        atomic_write_json(tmp_path / "state.json", {"a": 2})
+    assert not list(tmp_path.glob("*.tmp"))
+
+
+def test_engine_keeps_trading_when_a_save_fails(tmp_path, monkeypatch):
+    from alphaswarm import realtime as rt
+    from alphaswarm.data.synthetic import SyntheticConfig, generate_market
+    from alphaswarm.streams import ReplayStream
+
+    m = generate_market(SyntheticConfig(n_assets=40, n_days=400, seed=2))
+    cfg = RunConfig()
+    cfg.state_dir = str(tmp_path)
+    cfg.realtime.research_every_bars = cfg.realtime.max_research_every_bars = 10**6
+    eng = rt.RealtimeEngine(cfg, history=m.slice(0, 380))
+    eng.state["research"]["every"] = 10**6
+    real, n = rt.atomic_write_json, {"fails": 0}
+
+    def flaky(path, obj, compact=False):
+        if path.name == "realtime_state.json" and n["fails"] < 5:
+            n["fails"] += 1
+            raise PermissionError(13, "Access is denied")
+        real(path, obj, compact=compact)
+
+    monkeypatch.setattr(rt, "atomic_write_json", flaky)
+    infos = eng.run(ReplayStream(m, 380, stop=395))
+    assert len(infos) == 15 and all(i["status"] == "ok" for i in infos), "trading carried on"
+    kinds = [e["kind"] for e in eng.state["events"]]
+    assert kinds.count("checkpoint_failed") == 1 and "checkpoint_recovered" in kinds
+    assert json.loads((tmp_path / "realtime_state.json").read_text())["bars"] == 15, "state saved once it could"
+
+
+def test_dated_order_files_have_portable_names():
+    from alphaswarm.fsutil import safe_filename
+
+    assert safe_filename("2026-12-04T15:30:00") == "2026-12-04T15-30-00"
+    assert safe_filename("2026-12-04") == "2026-12-04"
+
+
+def test_book_lock_uses_msvcrt_on_windows(tmp_path, monkeypatch):
+    import builtins
+    import sys
+    import types
+
+    from alphaswarm.autopilot import AutopilotLocked, _Lock
+
+    held = set()
+    calls = []
+
+    def locking(fd, mode, n):
+        calls.append(mode)
+        key = "book"
+        if mode == fake.LK_NBLCK:
+            if key in held:
+                raise OSError("locked")
+            held.add(key)
+        elif mode == fake.LK_UNLCK:
+            held.discard(key)
+
+    fake = types.SimpleNamespace(LK_NBLCK=2, LK_UNLCK=0, locking=locking)
+    real_import = builtins.__import__
+
+    def no_fcntl(name, *a, **kw):
+        if name == "fcntl":
+            raise ImportError(name)
+        return real_import(name, *a, **kw)
+
+    monkeypatch.setitem(sys.modules, "msvcrt", fake)
+    monkeypatch.delitem(sys.modules, "fcntl", raising=False)
+    monkeypatch.setattr(builtins, "__import__", no_fcntl)
+
+    a, b = _Lock(tmp_path / "autopilot.lock"), _Lock(tmp_path / "autopilot.lock")
+    a.acquire()
+    with pytest.raises(AutopilotLocked):
+        b.acquire()
+    a.release()
+    b.acquire()
+    b.release()
+    assert calls == [2, 2, 0, 2, 0] and not held
