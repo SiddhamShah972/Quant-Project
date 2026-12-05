@@ -1,0 +1,16 @@
+# NSE India (cash equities, daily bhavcopy data).
+# Load with:  alphaswarm run --data data/nse.csv --config configs/nse.toml --state runs/nse
+
+[backtest]
+# about 248 trading sessions a year on NSE
+bars_per_year = 248
+# per side, in bps of value traded: STT on delivery 10 bps + exchange, SEBI, stamp duty, GST ~2-3 bps
+# + brokerage and slippage. Raise it for small caps.
+cost_bps = 15.0
+# Overnight shorts in the cash market are only possible via stock lending (SLB) or stock futures;
+# this charges the short side ~4% a year. The "long-short" result is only tradable through F&O stocks.
+borrow_bps = 400.0
+
+[autopilot]
+# capital in rupees
+capital = 10000000.0

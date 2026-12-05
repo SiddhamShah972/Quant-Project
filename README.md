@@ -316,6 +316,18 @@ One row per `(date, ticker)`. Column names are case-insensitive, and common alia
 
 Loading cleans the data and records a quality report: duplicates, non-positive prices, inconsistent OHLC, extreme returns. `load_yfinance()` is there for quick experiments, but Yahoo data is survivorship-biased. Use vendor data for real decisions.
 
+### NSE India (bhavcopy)
+
+Download the daily equity bhavcopy from nseindia.com (Market Data → Equity → Daily Reports / Historical Reports), as CSV or ZIP, into one folder. Two to three years of daily files is enough to start. Then:
+
+```bash
+alphaswarm import-nse downloads/bhavcopy --out data/nse.csv --top 300
+alphaswarm run --data data/nse.csv --config configs/nse.toml --state runs/nse
+alphaswarm realtime --replay --data data/nse.csv --config configs/nse.toml --state runs/nse-live
+```
+
+The importer reads the classic, UDiFF and "full" bhavcopy layouts and keeps the `EQ` series (`--series EQ,BE` for more). `--top` keeps the most traded stocks. It adjusts for splits and bonuses using the exchange's adjusted previous close on each ex-date, and the full bhavcopy adds `vwap` and `delivery_pct` as fields the agents can use. `configs/nse.toml` sets 248 sessions a year, Indian trading costs (STT and charges, about 15 bps a side) and rupee capital. Overnight shorts in the Indian cash market need stock lending or stock futures, so treat the short side as tradable only for F&O stocks. Bhavcopy files list only stocks trading that day, so a folder of past files has no survivorship bias.
+
 ---
 
 ## The factor language

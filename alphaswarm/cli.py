@@ -447,6 +447,22 @@ def cmd_bench(args) -> int:
     return 0
 
 
+def cmd_import_nse(args) -> int:
+    from .data.nse import import_nse
+
+    series = tuple(x.strip().upper() for x in args.series.split(",") if x.strip())
+    r = import_nse(args.paths, args.out, series=series, top=args.top, min_days=args.min_days)
+    print(f"read {r['files']} file(s): {r['stocks']} stocks x {r['days']} days ({r['first']} to {r['last']}), "
+          f"{r['rows']:,} rows")
+    print(f"split/bonus adjustments applied: {r['adjustments']}")
+    for msg in r["skipped"][:5]:
+        print(f"  skipped {msg}")
+    if len(r["skipped"]) > 5:
+        print(f"  ... and {len(r['skipped']) - 5} more skipped")
+    print(f"wrote {r['out']}\nnext: alphaswarm run --data {r['out']} --config configs/nse.toml --state runs/nse")
+    return 0
+
+
 def cmd_init_config(args) -> int:
     print(_to_toml(RunConfig().to_dict()))
     return 0
@@ -618,6 +634,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("status", help="summary of an autopilot or real-time state directory")
     p.add_argument("--state", required=True)
     p.set_defaults(fn=cmd_status)
+
+    p = sub.add_parser("import-nse", help="convert NSE India bhavcopy files (CSV/ZIP) into a --data table")
+    p.add_argument("paths", nargs="+", help="bhavcopy files or folders")
+    p.add_argument("--out", default="data/nse.csv", help="output CSV (default: data/nse.csv)")
+    p.add_argument("--series", default="EQ", help="series to keep, comma-separated (default: EQ)")
+    p.add_argument("--top", type=int, default=0, help="keep only the N most traded stocks (0 = all)")
+    p.add_argument("--min-days", type=int, default=60, help="drop stocks with fewer trading days")
+    p.set_defaults(fn=cmd_import_nse)
 
     p = sub.add_parser("init-config", help="print a default TOML config")
     p.set_defaults(fn=cmd_init_config)
