@@ -261,8 +261,8 @@ class ExecutionTracker:
         old = self.st["learned_cost_bps"]
         self.st["learned_cost_bps"] = round(est, 4)
         if old is None or abs(est - old) > 0.1 * max(old, 1e-9):
-            self._event("cost_model_updated", measured_bps=round(c["effective_bps"], 3), learned_bps=round(est, 3),
-                        assumed_bps=self.configured, fills=c["fills"])
+            self._event("cost_model_updated", measured_bps=round(float(c["effective_bps"]), 3),
+                        learned_bps=round(float(est), 3), assumed_bps=float(self.configured), fills=int(c["fills"]))
 
     def cost_bps(self) -> float:
         """Cost per unit traded to use: the learned one when enabled and available, else the configured one."""

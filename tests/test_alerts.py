@@ -112,3 +112,18 @@ def test_engine_alerts_on_kill_switch_and_lifecycle(tmp_path, hook):
     kinds = [g["kind"] for g in got]
     assert kinds[:1] == ["promoted"] and "engine_started" in kinds and "kill_switch" in kinds
     assert kinds[-1] == "engine_stopped"
+
+
+def test_numpy_values_never_lose_an_alert(tmp_path):
+    """Event values are often numpy scalars; formatting them once raised and silently dropped the alert."""
+    import json
+
+    import numpy as np
+
+    t = format_text("realtime", "cost_model_updated", {"measured_bps": np.float64(8.1234), "fills": np.int64(12),
+                                                       "flag": np.bool_(True), "reason": ""})
+    assert t == "AlphaSwarm [realtime] cost_model_updated: measured_bps=8.123, fills=12, flag=True"
+    al = Alerter(AlertsConfig(events=("cost_model_updated",)), tmp_path, "test")
+    assert al.notify("cost_model_updated", {"measured_bps": np.float64(8.1)})
+    rec = json.loads((tmp_path / "alerts.jsonl").read_text().splitlines()[-1])
+    assert rec["kind"] == "cost_model_updated" and "8.1" in rec["text"]

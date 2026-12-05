@@ -177,7 +177,7 @@ body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 Inter,system-u
 .live{display:inline-block;width:9px;height:9px;border-radius:50%;background:#7dffb3;margin-right:6px}
 .live.off{background:#ffb37d}
 main{padding:16px max(4vw,16px) 40px;max-width:1300px;margin:0 auto}
-.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(9.5em,1fr));gap:10px;margin-bottom:16px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(8.5em,1fr));gap:10px;margin-bottom:16px}
 .kpis div{border-top:3px solid var(--cob);padding-top:6px}
 .kpis b{display:block;font:700 26px "Space Grotesk",sans-serif;font-variant-numeric:tabular-nums;white-space:nowrap}
 .kpis span{font-size:13px;color:var(--muted)}
@@ -295,9 +295,10 @@ def _script_hashes(html: str) -> str:
     return " ".join("'sha256-" + base64.b64encode(hashlib.sha256(b.encode()).digest()).decode() + "'" for b in bodies)
 
 
-def _csp(html: str, connect: str) -> str:
-    return (f"default-src 'none'; script-src {_script_hashes(html)}; style-src 'unsafe-inline'; img-src data:; "
-            f"connect-src {connect}; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+def _csp(html: str, connect: str, meta: bool = False) -> str:
+    csp = (f"default-src 'none'; script-src {_script_hashes(html)}; style-src 'unsafe-inline'; img-src data:; "
+           f"connect-src {connect}; base-uri 'none'; form-action 'none'")
+    return csp if meta else csp + "; frame-ancestors 'none'"  # frame-ancestors only works as a header
 
 
 PAGE_CSP = _csp(PAGE, "'self'")
@@ -305,7 +306,7 @@ PAGE_CSP = _csp(PAGE, "'self'")
 
 def snapshot(state_dir, out_path) -> Path:
     html = PAGE.replace("<script>\n{", f"<script>window.__DATA__ = {_script_json(collect(state_dir))};</script>\n<script>\n{{", 1)
-    csp = _csp(html, "'none'")  # a file: no network access at all
+    csp = _csp(html, "'none'", meta=True)  # a file: no network access at all
     meta = f'<meta http-equiv="Content-Security-Policy" content="{csp}">'
     html = html.replace('<meta charset="utf-8">', '<meta charset="utf-8">' + meta, 1)
     out = Path(out_path)

@@ -62,7 +62,12 @@ def format_text(source: str, kind: str, event: dict, suppressed: int = 0) -> str
     when = event.get("ts") or event.get("date") or ""
     parts = []
     for k, v in event.items():
-        if k in _SKIP or v is None or v == "" or v == []:
+        if hasattr(v, "item") and not isinstance(v, (str, bytes)):  # numpy scalar -> plain Python value
+            try:
+                v = v.item()
+            except (ValueError, TypeError):
+                v = str(v)
+        if k in _SKIP or v is None or (isinstance(v, (str, list, tuple, dict)) and len(v) == 0):
             continue
         if isinstance(v, float):
             v = f"{v:.4g}"

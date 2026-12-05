@@ -112,6 +112,8 @@ def test_realtime_closes_the_loop_with_a_simulated_broker(tmp_path):
     assert "## Execution (fills from the OMS)" in report
     assert verify_state(tmp_path)["ok"], "fill files are in the audit log"
     assert any(e["kind"] == "cost_model_updated" for e in eng.state["events"])
+    alerts = [json.loads(line) for line in (tmp_path / "alerts.jsonl").read_text().splitlines()]
+    assert any(a["kind"] == "cost_model_updated" for a in alerts), "the alert is delivered, not lost"
 
 
 def test_autopilot_reconciles_and_measures_costs(tmp_path):
