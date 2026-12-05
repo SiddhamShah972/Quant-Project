@@ -164,11 +164,24 @@ return, active return vs the equal-weight market and max drawdown, plus how many
 `replay_step_days`) is already a walk-forward simulation. Reuse it if it fits instead of writing a second
 mechanism; if you build a new command (`alphaswarm walkforward`), share code with it.
 
+### 3d. Judge factors the way they will be traded (long-only)
+
+With `portfolio.long_only = true` (the owner's NSE setup), each factor is still evaluated and accepted as a
+**long-short, dollar-neutral** book (`Backtester`, critic, report "Execution" row), and only the final
+portfolio is long-only. A factor whose edge sits mostly in the short side passes the critic but cannot be
+traded in a demat account. When `long_only` is on, also compute each factor's **long-only active return**:
+hold the top `top_fraction` with `long_only_weights` (`alphaswarm/analytics/backtest.py`), subtract the
+equal-weight universe benchmark (`benchmark_run`), and add a critic check that this active series is positive
+on validation, with its Sharpe and deflated Sharpe shown in the report. This adds a check; it must not replace
+or loosen any existing one (AGENTS.md rule 2). Default behaviour with `long_only = false` is unchanged.
+
 ### Tests
 
 - `rebalance_every = 1` gives results identical to before (regression test on a fixed seed).
 - With `k = 5`, weights only change every 5 sessions and turnover/costs fall accordingly.
 - Walk-forward: each fold's research uses no data from its test window (truncation test).
+- Long-only check: a factor whose profit comes only from shorting the bottom names is rejected when
+  `long_only = true` and accepted as before when it is false.
 
 ### Done when
 
