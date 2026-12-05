@@ -652,7 +652,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return args.fn(args)
     except KeyboardInterrupt:
-        print("interrupted: state was saved after the last completed cycle", file=sys.stderr)
+        if args.cmd in ("dashboard", "status", "verify", "security-check", "report", "explain"):
+            print("stopped", file=sys.stderr)  # read-only commands: nothing to save
+        else:
+            print("interrupted: state was saved after the last completed cycle", file=sys.stderr)
         return 130
     except (FileNotFoundError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
