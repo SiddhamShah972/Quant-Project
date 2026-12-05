@@ -9,7 +9,7 @@ import numpy as np
 from ..expr.evaluator import Evaluator
 from ..expr.nodes import canonical, parse, strip_neg
 from ..expr.ops import cs_zscore
-from .backtest import Backtester, FactorRun, smooth_weights
+from .backtest import Backtester, FactorRun, long_only_weights, smooth_weights
 from .metrics import finite
 from .risk import apply_risk, risk_enabled
 
@@ -23,6 +23,8 @@ class PortfolioSpec:
     method: str
     halflife: float
     risk: dict | None = None  # RiskConfig fields; None = gross-1 book without overlay
+    long_only: bool = False  # hold only the most attractive names, fully invested (no shorts, no leverage)
+    top_fraction: float = 0.3  # long-only: share of the universe held
 
     def __post_init__(self):
         if not self.factors or len(self.factors) != len(self.weights):
@@ -30,18 +32,24 @@ class PortfolioSpec:
                              f"{len(self.weights)} weights)")
         if not all(np.isfinite(w) for w in self.weights) or not np.isfinite(self.halflife) or self.halflife < 0:
             raise ValueError("portfolio spec weights and halflife must be finite (halflife >= 0)")
+        if not 0 < self.top_fraction <= 1:
+            raise ValueError("portfolio spec top_fraction must be in (0, 1]")
 
     def to_dict(self) -> dict:
         d = {"factors": self.factors, "weights": [float(w) for w in self.weights],
              "method": self.method, "halflife": float(self.halflife)}
         if self.risk:
             d["risk"] = dict(self.risk)
+        if self.long_only:  # only written when on: specs saved before long-only existed read back unchanged
+            d["long_only"] = True
+            d["top_fraction"] = float(self.top_fraction)
         return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "PortfolioSpec":
         return cls(list(d["factors"]), [float(w) for w in d["weights"]], d["method"], float(d["halflife"]),
-                   dict(d["risk"]) if d.get("risk") else None)
+                   dict(d["risk"]) if d.get("risk") else None, bool(d.get("long_only", False)),
+                   float(d.get("top_fraction", 0.3)))
 
     def risk_config(self):
         from ..config import RiskConfig
@@ -107,14 +115,16 @@ def fit_weights(method: str, runs: list[FactorRun], fit: slice, shrinkage: float
 
 
 def book_weights(ev: Evaluator, bt: Backtester, spec: PortfolioSpec, overlay: bool = True):
-    """Combined signal and the book's weights: rank -> smoothing -> (risk overlay)."""
+    """Combined signal and the book's weights: rank -> (long-only) -> smoothing -> (risk overlay)."""
     sig = combine(ev, spec.factors, spec.weights)
     w, _ = bt.weights(sig)
+    if spec.long_only:
+        w = long_only_weights(w, spec.top_fraction)
     w = smooth_weights(w, spec.halflife)
     rc = spec.risk_config()
     if overlay and risk_enabled(rc):
         cache = ev.__dict__.setdefault("_risk_models", {})  # the model depends on data only
-        w = apply_risk(w, ev.fields["returns"], rc, cache=cache)
+        w = apply_risk(w, ev.fields["returns"], rc, cache=cache, long_only=spec.long_only)
     return sig, w
 
 

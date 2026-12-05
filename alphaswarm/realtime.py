@@ -36,7 +36,7 @@ import numpy as np
 from . import fsutil
 from .alerts import Alerter
 from .agents.operations import _AUDITED_ORDER_KEYS, TRACK_FIELDS, decide_deployment, format_track_row, live_stats, prune_or_keep, read_track_record
-from .analytics.backtest import BacktestConfig, borrow_cost
+from .analytics.backtest import BacktestConfig, borrow_cost, long_only_weights
 from .analytics.metrics import set_periods_per_year
 from .analytics.portfolio import PortfolioSpec
 from .analytics.risk import estimate_model, overlay_row, risk_enabled
@@ -286,7 +286,7 @@ class StreamingScorer:
             if lo >= 0:
                 self.model = estimate_model(history.fields["returns"][lo : end + 1], rc.model_factors)
                 self.model_at = r
-        return overlay_row(w, self.model, rc)
+        return overlay_row(w, self.model, rc, long_only=self.spec.long_only)
 
     def score(self, history: GrowingPanel) -> tuple[np.ndarray, np.ndarray]:
         win = history.window(self.window)
@@ -296,6 +296,8 @@ class StreamingScorer:
         ev = TailEvaluator(win, uni, self.groups, self.bcfg.min_assets, self.need)
         sig = self._combine_last(ev, uni[-1:])
         target = _row_weights(sig, uni[-1], self.groups, self.sector, self.bcfg.min_assets)
+        if self.spec.long_only:
+            target = long_only_weights(target, self.spec.top_fraction)
         if self.alpha is None:
             return self._overlay(target, history), sig
         if self.cur is None:

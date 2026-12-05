@@ -79,6 +79,8 @@ class PortfolioConfig:
     methods: list[str] = field(default_factory=lambda: ["equal", "icir", "mvo"])
     halflives: list[float] = field(default_factory=lambda: [0, 2, 5])
     shrinkage: float = 0.5
+    long_only: bool = False  # no shorts: hold the most attractive names, fully invested (e.g. an Indian demat account)
+    top_fraction: float = 0.3  # long-only: share of the universe held
 
 
 @dataclass

@@ -149,6 +149,12 @@ def write_report(swarm, holdout: dict | None, out_dir: str | Path | None = None)
         w("")
         w(f"Method `{p['spec']['method']}`, turnover half-life {p['spec']['halflife']} days, "
           f"{len(p['spec']['factors'])} factors. Weights fitted on train + validation only.")
+        if p["spec"].get("long_only"):
+            w("")
+            w(f"**Long-only**: holds the top {p['spec'].get('top_fraction', 0.3):.0%} of the universe, fully invested, "
+              "no shorts. Most of a long-only book's return is the market's, so judge it by the *active* rows "
+              "below (return above an equal-weight basket of the same stocks; the active Sharpe is the "
+              "information ratio).")
         w("")
         rows = []
         for name in ("train", "validation", "test"):
@@ -158,6 +164,18 @@ def write_report(swarm, holdout: dict | None, out_dir: str | Path | None = None)
                          _f(s["ic"], 4), _f(s["turnover"], 2)])
         w(_table(["Segment", "Net Sharpe", "Gross Sharpe", "Ann. return", "Ann. vol", "Max DD", "IC", "Daily turnover"], rows))
         w("")
+        if p.get("benchmark") and p.get("active"):
+            rows = []
+            for name in ("train", "validation", "test"):
+                b, a_ = p["benchmark"][name], p["active"][name]
+                rows.append([name + (" (holdout)" if name == "test" else ""), _f(b["sharpe"]),
+                             _f(b["ann_return"], 1, True), _f(a_["ann_return"], 1, True), _f(a_["ann_vol"], 1, True),
+                             _f(a_["sharpe"])])
+            w("Against the market (equal-weight basket of the same universe):")
+            w("")
+            w(_table(["Segment", "Market Sharpe", "Market return", "Active return", "Tracking error",
+                      "Information ratio"], rows))
+            w("")
         views = holdout.get("holdout_views", 1)
         if views > 1:
             w(f"> **Warning:** the holdout has now been evaluated {views} times for this state directory. "

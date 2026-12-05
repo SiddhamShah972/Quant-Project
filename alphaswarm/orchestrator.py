@@ -25,7 +25,7 @@ from .agents.meta import MetaAgent
 from .agents.portfolio import PortfolioAgent
 from .agents.researcher import ResearchAgent
 from .analytics.attribution import attribute, capacity_curve, ic_decay, style_returns
-from .analytics.backtest import Backtester, borrow_cost, make_segments
+from .analytics.backtest import Backtester, FactorRun, benchmark_run, borrow_cost, make_segments
 from .analytics.metrics import rowwise_corr, set_periods_per_year
 from .analytics.portfolio import PortfolioSpec, factor_signal, portfolio_run
 from .bus import MessageBus, Topics
@@ -356,6 +356,15 @@ class Swarm:
                     "net": [None if not np.isfinite(x) else float(x) for x in run.pnl_net],
                 },
             }
+            # the market: an equal-weight basket of the same universe. A long-only book earns mostly this, so
+            # its skill is the active return above it (information ratio), not its own Sharpe
+            bench = benchmark_run(bt)
+            active = FactorRun(pnl_gross=run.pnl_net - bench.pnl_net, cost=np.zeros_like(run.cost),
+                               turnover=run.turnover, ic=run.ic, coverage=run.coverage)
+            out["portfolio"]["benchmark"] = {name: {k: bench.stats(getattr(seg, name))[k] for k in keys}
+                                             for name in ("train", "validation", "test")}
+            out["portfolio"]["active"] = {name: {k: active.stats(getattr(seg, name))[k] for k in keys}
+                                          for name in ("train", "validation", "test")}
         planted = full.quality.get("synthetic", {}).get("planted", {})
         if planted and self.kb.active_factors():
             out["planted_recovery"] = self._planted_recovery(ev, ectx, planted)

@@ -14,6 +14,10 @@ The overlay turns any dollar-neutral target into a risk-managed book:
 3. **volatility target**: scale so ex-ante annualised volatility equals
    ``target_vol``, never above ``max_gross`` leverage.
 
+A long-only book (``long_only=True``) is never made market- or beta-neutral,
+which would need shorts: capped weight goes to the other held names, and the
+volatility target can only move money into cash (no leverage).
+
 The same function runs in backtests, the autopilot and the real-time engine,
 so research, deployment and trading see the same book.
 """
@@ -94,10 +98,36 @@ def _project_neutral(w: np.ndarray, adjust: np.ndarray, beta: np.ndarray | None)
     return out
 
 
-def overlay_row(w: np.ndarray, model: RiskModel | None, cfg, ann: float | None = None) -> np.ndarray:
+def _overlay_long_only(w: np.ndarray, model: RiskModel | None, cfg, ann: float | None) -> np.ndarray:
+    total = w.sum()
+    active = w > 0
+    if cfg.max_weight > 0 and active.sum() * cfg.max_weight >= 1.0:  # caps are feasible: pin and redistribute
+        pinned = np.zeros_like(active)
+        for _ in range(100):
+            cap = cfg.max_weight * total
+            over = active & ~pinned & (w > cap * (1 + 1e-12))
+            if not over.any():
+                break
+            pinned |= over
+            w = np.where(pinned, cap, w)
+            free = active & ~pinned
+            room = total - w[pinned].sum()
+            if free.any() and w[free].sum() > 0:
+                w = np.where(free, w * room / w[free].sum(), w)
+    if cfg.target_vol > 0 and model is not None:
+        vol = np.sqrt(max(model.variance(w), 0.0) * (ann or periods_per_year()))
+        if vol > 0:
+            w = w * min(cfg.target_vol / vol, 1.0)  # the rest stays in cash: a long-only account does not borrow
+    return w
+
+
+def overlay_row(w: np.ndarray, model: RiskModel | None, cfg, ann: float | None = None,
+                long_only: bool = False) -> np.ndarray:
     gross0 = np.abs(w).sum()
     if gross0 == 0:
         return w
+    if long_only:
+        return _overlay_long_only(w, model, cfg, ann)
     active = w != 0
     beta = model.beta if (model is not None and cfg.beta_neutral) else None
     if beta is not None:
@@ -151,7 +181,8 @@ def models_for(returns: np.ndarray, cfg, offset: int = 0, cache: dict | None = N
     return out
 
 
-def apply_risk(W: np.ndarray, returns: np.ndarray, cfg, offset: int = 0, cache: dict | None = None) -> np.ndarray:
+def apply_risk(W: np.ndarray, returns: np.ndarray, cfg, offset: int = 0, cache: dict | None = None,
+               long_only: bool = False) -> np.ndarray:
     """Overlay every row of a (T x N) weight matrix with the model in force at that row."""
     if not risk_enabled(cfg):
         return W
@@ -164,5 +195,5 @@ def apply_risk(W: np.ndarray, returns: np.ndarray, cfg, offset: int = 0, cache: 
         while j + 1 < len(refresh) and refresh[j + 1] <= t:
             j += 1
             model = models[refresh[j]]
-        out[t] = overlay_row(W[t], model, cfg, ann)
+        out[t] = overlay_row(W[t], model, cfg, ann, long_only=long_only)
     return out

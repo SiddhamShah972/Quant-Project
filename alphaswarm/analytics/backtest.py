@@ -18,7 +18,7 @@ from ..expr.ops import EvalContext, _uni, cs_rank, get_backend, grp_demean
 from .metrics import finite, max_drawdown, periods_per_year, rowwise_corr, sharpe
 
 __all__ = ["BacktestConfig", "SplitConfig", "Segments", "make_segments", "FactorRun", "Backtester", "smooth_weights",
-           "borrow_cost", "borrow_per_bar"]
+           "borrow_cost", "borrow_per_bar", "long_only_weights", "benchmark_run"]
 
 
 @dataclass
@@ -197,6 +197,48 @@ class Backtester:
             cov = (np.abs(w) > 0).sum(axis=1) / np.maximum(self.universe.sum(axis=1), 1)
         ic = np.where(ok, ic, np.nan)
         return FactorRun(pnl_gross=pnl, cost=cost, turnover=turnover, ic=ic, coverage=cov.astype(float))
+
+
+def benchmark_run(bt: "Backtester") -> FactorRun:
+    """The market a long-only book is measured against: every name in the universe, equally weighted."""
+    u = np.asarray(bt.universe, dtype=bool)  # known on the day: no look at which names trade tomorrow
+    n = u.sum(axis=1, keepdims=True)
+    w = np.divide(u.astype(np.float64), n, out=np.zeros(u.shape), where=n > 0)
+    return bt.run(None, weights=w)
+
+
+def long_only_weights(w: np.ndarray, top_fraction: float = 0.3) -> np.ndarray:
+    """Long-only book from long-short weights: the most attractive ``top_fraction`` of names, fully invested.
+
+    ``w`` is a dollar-neutral rank book (row by row, any shape ``(..., N)``); its weights rise
+    with the signal. Names above the ``1 - top_fraction`` quantile are held, weighted by how far
+    they are above it, and each row sums to 1 (no shorts, no leverage). Rows without names stay 0.
+    """
+    w = np.asarray(w, dtype=np.float64)
+    if not 0 < top_fraction <= 1:
+        raise ValueError("top_fraction must be in (0, 1]")
+    flat = w.reshape(-1, w.shape[-1])
+    held = np.isfinite(flat) & (flat != 0)
+    n = held.sum(axis=1)
+    x = np.where(held, flat, -np.inf)
+    srt = -np.sort(-x, axis=1)  # descending; names not in the book sort last
+    k = np.maximum(1, np.rint(top_fraction * n)).astype(np.int64)
+    rows = np.arange(flat.shape[0])
+    lo = srt[rows, np.maximum(n - 1, 0)]  # least attractive name in the book
+    hi = srt[:, 0]
+    with np.errstate(invalid="ignore"):
+        # the best name not held: weights start from zero just above it (all held: just below the worst)
+        cut = np.where(k < n, srt[rows, np.minimum(k, flat.shape[1] - 1)], lo - (hi - lo + 1.0) * 1e-6)
+        y = np.where(held, np.maximum(flat - cut[:, None], 0.0), 0.0)
+    tot = y.sum(axis=1)
+    ties = (n > 0) & (tot <= 0)
+    for t in np.flatnonzero(ties):  # ties at the cut (rare): hold the top k equally
+        order = np.argsort(-x[t], kind="stable")[: k[t]]
+        y[t] = 0.0
+        y[t, order] = 1.0
+    tot = y.sum(axis=1)
+    out = np.divide(y, tot[:, None], out=np.zeros_like(y), where=tot[:, None] > 0)
+    return out.reshape(w.shape)
 
 
 def smooth_weights(w: np.ndarray, halflife: float) -> np.ndarray:

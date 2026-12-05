@@ -33,6 +33,8 @@ def _load_cfg(args) -> RunConfig:
         cfg.llm.enabled = True
     if getattr(args, "cost_bps", None) is not None:
         cfg.backtest.cost_bps = args.cost_bps
+    if getattr(args, "long_only", False):
+        cfg.portfolio.long_only = True
     ap = cfg.autopilot
     if getattr(args, "replay", False):
         ap.replay = True
@@ -505,6 +507,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     def data_args(p):
         p.add_argument("--config", help="TOML/JSON config file")
+        p.add_argument("--long-only", action="store_true",
+                       help="no shorts: hold the most attractive stocks, fully invested (portfolio.long_only)")
         p.add_argument("--data", help="CSV/Parquet long table (date,ticker,close,...); default: synthetic")
         p.add_argument("--sectors", help="CSV mapping ticker -> sector")
 
