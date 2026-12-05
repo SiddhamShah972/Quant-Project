@@ -47,16 +47,25 @@ row `t` uses data up to `t` only). The import pre-filter defeats it.
    `forward_returns` gives NaN after the last price. Document that a delisting return is not modelled
    (limitation, mention in the report notes).
 4. In `configs/nse.toml` add a `[universe]` section so the tradable set is chosen point-in-time by the engine:
-   `top_n = 300`, `adv_window = 63`, `min_history = 250`, `min_price = 10.0`, and a `min_dollar_volume`
+   `top_n = 300`, `adv_window = 63`, `min_history = 250`, `min_price = 0.0`, and a `min_dollar_volume`
    (average daily traded value in rupees; start with `5e7`, i.e. ₹5 crore, and explain the choice in a comment).
-5. `fetch-nse` and `import-nse`: update help texts and the README section "NSE India: free, official data".
+   **Why `min_price = 0`:** the importer back-adjusts prices for splits and bonuses, so a stock that traded at
+   ₹40 before a later 1:5 split shows ₹8 in the file. A price floor on *adjusted* prices would drop it from the
+   past universe because of a split that had not happened yet: look-ahead. Traded value (volume × close) does
+   not change under the adjustment (volume is scaled the other way), so `min_dollar_volume` is safe and already
+   removes illiquid penny stocks.
+6. The import pre-filter must use **the same liquidity measure as `universe_mask`** (volume × close, missing
+   days counted as 0, same `adv_window`), so the pre-filter can never drop a stock the engine's universe
+   would have picked. Warn if `top` is smaller than `[universe].top_n`.
+7. `fetch-nse` and `import-nse`: update help texts and the README section "NSE India: free, official data".
 
 ### Tests (add to `tests/test_nse.py`)
 
 - A stock that is tiny for the first half of a hand-made dataset and large in the second half must **not**
   be tradable in the first half, and must be in the file.
 - **Truncation test:** import the same files with and without the last 100 days; the universe mask for every
-  day before the cut must be identical.
+  day before the cut must be identical. Put a **1:5 split in the last 100 days** of one stock, so the test
+  also proves that back-adjustment cannot change the past universe.
 - A stock that stops trading halfway (delisting) stays in the output with its history.
 - The existing tests keep passing.
 
