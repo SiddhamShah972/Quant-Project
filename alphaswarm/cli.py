@@ -46,7 +46,7 @@ def _load_cfg(args) -> RunConfig:
         ap.lookback_days = args.lookback
     if getattr(args, "capital", None) is not None and hasattr(ap, "capital"):
         ap.capital = args.capital
-    return cfg
+    return cfg.validate()
 
 
 def _panel_for(args, cfg: RunConfig):
@@ -205,6 +205,13 @@ def cmd_status(args) -> int:
         return 1
     realtime = rt_path.exists()
     st = json.loads((rt_path if realtime else ap_path).read_text())
+    try:  # annualise like the book itself (minute bars are not 252 a year)
+        from .analytics.metrics import set_periods_per_year
+
+        saved = json.loads((sd / "config.json").read_text())
+        set_periods_per_year(float(saved["backtest"]["bars_per_year"]))
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
     champ = st["champions"][-1] if st["champions"] else None
     live = live_stats(read_track_record(sd))
     kill = kill_status(sd)
@@ -288,7 +295,8 @@ def cmd_verify(args) -> int:
     print(f"audit log        : {rep['entries']} entries, {sig}")
     if rep.get("unsigned_prefix") and rep["keyed"]:
         print(f"                   the first {rep['unsigned_prefix']} entries predate the signing key")
-    print(f"track record     : {rep['track_rows']} rows checked against the log")
+    print(f"track record     : {rep['track_rows']} rows checked against the log"
+          + (f" ({rep['baseline_rows']} older rows against its baseline snapshot)" if rep.get("baseline_rows") else ""))
     for p in rep["problems"]:
         print(f"PROBLEM: {p}")
     print("integrity OK" if rep["ok"] else "INTEGRITY CHECK FAILED")

@@ -56,6 +56,13 @@ def _num(x):
     return v if math.isfinite(v) else None
 
 
+def _bars_per_year(sd: Path) -> float:
+    """The book's own annualisation (252 for daily bars, 98,280 for minute bars), from its saved config."""
+    cfg = _read_json(sd / "config.json") or {}
+    v = _num((cfg.get("backtest") or {}).get("bars_per_year"))
+    return v if v and v > 0 else 252.0
+
+
 def _track(sd: Path, max_points: int = 600) -> dict:
     path = sd / "track_record.csv"
     if not path.exists():
@@ -75,8 +82,9 @@ def _track(sd: Path, max_points: int = 600) -> dict:
     stats = {"bars": len(rows)}
     if len(nets) > 20:
         m = sum(nets) / len(nets)
-        sd = math.sqrt(sum((x - m) ** 2 for x in nets) / (len(nets) - 1))
-        stats.update({"sharpe": m / sd * math.sqrt(252) if sd > 0 else None, "total_return": eq - 1,
+        vol = math.sqrt(sum((x - m) ** 2 for x in nets) / (len(nets) - 1))
+        ann = _bars_per_year(sd)
+        stats.update({"sharpe": m / vol * math.sqrt(ann) if vol > 0 else None, "total_return": eq - 1,
                       "max_drawdown": maxdd, "current_drawdown": eq / peak - 1,
                       "hit_rate": sum(x > 0 for x in nets) / len(nets)})
     return {"points": pts, "stats": stats}

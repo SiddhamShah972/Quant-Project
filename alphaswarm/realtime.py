@@ -37,18 +37,17 @@ from .alerts import Alerter
 from .agents.operations import _AUDITED_ORDER_KEYS, TRACK_FIELDS, decide_deployment, format_track_row, live_stats, prune_or_keep, read_track_record
 from .analytics.backtest import BacktestConfig, borrow_cost
 from .analytics.metrics import set_periods_per_year
-from .analytics.portfolio import PortfolioSpec, combine
+from .analytics.portfolio import PortfolioSpec
 from .analytics.risk import estimate_model, overlay_row, risk_enabled
 from .autopilot import _Lock, _f, _spark
 from .config import RunConfig
 from .data.panel import MarketPanel, UniverseConfig, universe_mask
-from .expr.evaluator import Evaluator
 from .expr.nodes import canonical, lookback, parse, rows_needed, strip_neg
 from .expr.ops import OPS, EvalContext, cs_rank, cs_zscore, grp_demean
 from .live import build_stack, health_table, spec_weights
 from .memory import FactorRecord, KnowledgeBase, atomic_write_json
 from .pretrade import apply_limits, kill_status, limits_enabled, trailing_adv
-from .security import AuditLog, load_key, seal_manifest, secure_state_dir, spec_digest
+from .security import load_key, open_audit, seal_manifest, secure_state_dir, spec_digest
 
 log = logging.getLogger("alphaswarm.realtime")
 
@@ -433,7 +432,7 @@ def _default_state(cfg: RunConfig) -> dict:
 
 class RealtimeEngine:
     def __init__(self, cfg: RunConfig, history: MarketPanel, llm_client=None):
-        self.cfg = cfg
+        self.cfg = cfg.validate()
         set_periods_per_year(cfg.backtest.bars_per_year)
         _set_threads(cfg.realtime.live_threads)  # small per-bar work: threads only add overhead and contention
         self.state_dir = secure_state_dir(cfg.state_dir, cfg.security.private_state)
@@ -445,7 +444,7 @@ class RealtimeEngine:
         try:
             self.key = load_key(cfg.security)
             if cfg.security.audit_log:
-                self.audit = AuditLog(self.state_dir / "audit.log", self.key)
+                self.audit = open_audit(self.state_dir, self.key)
             cfg.save(self.state_dir / "config.json")
             self.kb = KnowledgeBase(self.state_dir)
             path = self.state_dir / "realtime_state.json"

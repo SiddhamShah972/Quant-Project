@@ -86,7 +86,7 @@ class Swarm:
     ):
         """``deploy=False`` leaves the saved (champion) portfolio untouched; the
         autopilot's deployment agent decides whether the new one replaces it."""
-        self.cfg = cfg
+        self.cfg = cfg.validate()
         self.deploy = deploy
         set_periods_per_year(cfg.backtest.bars_per_year)
         _select_cpu_backend(cfg.compute.cpu)

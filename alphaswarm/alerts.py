@@ -98,7 +98,7 @@ class Alerter:
         self._worker: threading.Thread | None = None
         if self.url:
             self._q = queue.Queue(maxsize=200)
-            self._worker = threading.Thread(target=self._run, name="alphaswarm-alerts", daemon=True)
+            self._worker = threading.Thread(target=self._run, args=(self._q,), name="alphaswarm-alerts", daemon=True)
             self._worker.start()
 
     # ---- producer side (called from the engines) --------------------------
@@ -137,11 +137,11 @@ class Alerter:
         with urllib.request.urlopen(req, timeout=self.cfg.timeout_seconds) as resp:
             resp.read(1024)
 
-    def _run(self) -> None:
+    def _run(self, q: queue.Queue) -> None:  # its own reference: close() may drop self._q while it still runs
         while True:
-            body = self._q.get()
+            body = q.get()
             if body is None:
-                self._q.task_done()
+                q.task_done()
                 return
             for attempt in range(self.cfg.retries + 1):
                 try:
@@ -155,7 +155,7 @@ class Alerter:
                                     type(exc).__name__)
                     else:
                         time.sleep(min(2.0 ** attempt, 8.0))
-            self._q.task_done()
+            q.task_done()
 
     def close(self, timeout: float = 5.0) -> None:
         """Deliver what is queued (up to ``timeout`` seconds), then stop the worker."""

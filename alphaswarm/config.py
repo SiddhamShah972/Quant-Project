@@ -231,7 +231,16 @@ class RunConfig:
 
     @classmethod
     def from_dict(cls, d: dict) -> "RunConfig":
-        return _build(cls, d, "config")
+        cfg = _build(cls, d, "config")
+        cfg.validate()
+        return cfg
+
+    def validate(self) -> "RunConfig":
+        """Reject settings that cannot be meant (negative costs, empty method lists, ...), all at once."""
+        problems = _problems(self)
+        if problems:
+            raise ValueError("invalid configuration:\n  " + "\n  ".join(problems))
+        return self
 
     @classmethod
     def load(cls, path: str | Path) -> "RunConfig":
@@ -247,6 +256,102 @@ class RunConfig:
 
     def save(self, path: str | Path) -> None:
         Path(path).write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
+
+
+def _problems(c: "RunConfig") -> list[str]:
+    out: list[str] = []
+
+    def need(ok: bool, msg: str) -> None:
+        if not ok:
+            out.append(msg)
+
+    def one_of(value, name: str, allowed) -> None:
+        need(value in allowed, f"{name} = {value!r}: must be one of {sorted(allowed)}")
+
+    def at_least(value, name: str, lo) -> None:
+        need(isinstance(value, (int, float)) and not isinstance(value, bool) and value >= lo,
+             f"{name} = {value!r}: must be a number >= {lo}")
+
+    def between(value, name: str, lo, hi) -> None:
+        need(isinstance(value, (int, float)) and not isinstance(value, bool) and lo <= value <= hi,
+             f"{name} = {value!r}: must be between {lo} and {hi}")
+
+    one_of(c.data.source, "data.source", {"synthetic", "csv", "parquet", "yfinance"})
+    at_least(c.data.max_abs_return, "data.max_abs_return", 1e-9)
+    b = c.backtest
+    at_least(b.delay, "backtest.delay", 0)
+    for name in ("cost_bps", "borrow_bps", "impact_coef", "aum"):
+        at_least(getattr(b, name), f"backtest.{name}", 0)
+    at_least(b.min_assets, "backtest.min_assets", 2)
+    at_least(b.bars_per_year, "backtest.bars_per_year", 1)
+    one_of(b.neutralize, "backtest.neutralize", {"none", "market", "sector"})
+    u = c.universe
+    for name in ("min_price", "min_dollar_volume", "top_n", "min_history"):
+        at_least(getattr(u, name), f"universe.{name}", 0)
+    at_least(u.adv_window, "universe.adv_window", 1)
+    se = c.search
+    at_least(se.rounds, "search.rounds", 0)
+    for name in ("batch_size", "population", "max_depth", "max_size", "workers", "max_submissions_per_round"):
+        at_least(getattr(se, name), f"search.{name}", 1)
+    need(bool(se.windows) and all(isinstance(w, int) and 1 <= w <= 252 for w in se.windows),
+         f"search.windows = {se.windows!r}: needs integers between 1 and 252")
+    between(se.min_coverage, "search.min_coverage", 0, 1)
+    cr = c.critic
+    between(cr.max_corr, "critic.max_corr", 0, 1)
+    between(cr.max_style_r2, "critic.max_style_r2", 0, 1)
+    between(cr.min_dsr, "critic.min_dsr", 0, 1)
+    at_least(cr.min_val_days, "critic.min_val_days", 1)
+    at_least(cr.max_library, "critic.max_library", 1)
+    one_of(cr.dsr_variance, "critic.dsr_variance", {"null", "empirical"})
+    pf = c.portfolio
+    need(bool(pf.methods) and set(pf.methods) <= {"equal", "icir", "mvo"},
+         f"portfolio.methods = {pf.methods!r}: needs one or more of equal, icir, mvo")
+    need(bool(pf.halflives) and all(isinstance(h, (int, float)) and h >= 0 for h in pf.halflives),
+         f"portfolio.halflives = {pf.halflives!r}: needs one or more numbers >= 0")
+    between(pf.shrinkage, "portfolio.shrinkage", 0, 1)
+    r = c.risk
+    at_least(r.target_vol, "risk.target_vol", 0)
+    at_least(r.max_gross, "risk.max_gross", 1e-9)
+    between(r.max_weight, "risk.max_weight", 0, 1)
+    at_least(r.model_factors, "risk.model_factors", 1)
+    at_least(r.model_refresh, "risk.model_refresh", 1)
+    need(isinstance(r.model_window, int) and r.model_window > max(r.model_factors, 1),
+         f"risk.model_window = {r.model_window!r}: must exceed risk.model_factors")
+    for name in ("max_weight", "max_gross", "max_participation", "max_turnover"):
+        at_least(getattr(c.limits, name), f"limits.{name}", 0)
+    at_least(c.limits.adv_window, "limits.adv_window", 1)
+    a = c.autopilot
+    for name in ("cycles", "interval_minutes", "lookback_days", "research_rounds", "bootstrap_rounds",
+                 "target_library"):
+        at_least(getattr(a, name), f"autopilot.{name}", 0)
+    for name in ("replay_start_days", "replay_step_days", "research_every", "decay_patience"):
+        at_least(getattr(a, name), f"autopilot.{name}", 1)
+    need(a.max_research_every >= a.research_every, "autopilot.max_research_every must be >= research_every")
+    at_least(a.health_window, "autopilot.health_window", 2)
+    between(a.max_drawdown, "autopilot.max_drawdown", 1e-9, 1)
+    between(a.derisk_scale, "autopilot.derisk_scale", 0, 1)
+    at_least(a.capital, "autopilot.capital", 1e-9)
+    rt = c.realtime
+    for name in ("research_every_bars", "max_research_every_bars", "monitor_every_bars", "replay_start_bars",
+                 "checkpoint_every_bars", "live_threads"):
+        at_least(getattr(rt, name), f"realtime.{name}", 1)
+    for name in ("rebalance_threshold", "max_history_bars", "research_window_bars", "replay_speed",
+                 "stale_after_seconds"):
+        at_least(getattr(rt, name), f"realtime.{name}", 0)
+    at_least(rt.poll_seconds, "realtime.poll_seconds", 1e-3)
+    at_least(rt.max_bar_file_mb, "realtime.max_bar_file_mb", 1e-3)
+    al = c.alerts
+    at_least(al.min_interval_seconds, "alerts.min_interval_seconds", 0)
+    at_least(al.timeout_seconds, "alerts.timeout_seconds", 1e-3)
+    at_least(al.retries, "alerts.retries", 0)
+    need(all(isinstance(e, str) for e in al.events), "alerts.events must be a list of event names")
+    cp = c.compute
+    one_of(cp.cpu, "compute.cpu", {"auto", "numba", "numpy"})
+    one_of(cp.gpu, "compute.gpu", {"auto", "on", "off"})
+    one_of(cp.gpu_dtype, "compute.gpu_dtype", {"float32", "float64"})
+    at_least(c.llm.every_n_rounds, "llm.every_n_rounds", 1)
+    at_least(c.llm.proposals_per_round, "llm.proposals_per_round", 0)
+    return out
 
 
 def _build(cls, d: Any, where: str):

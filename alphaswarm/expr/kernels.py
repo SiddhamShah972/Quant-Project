@@ -55,8 +55,16 @@ def _ensure_writable_cache() -> None:
     current = config.CACHE_DIR
     if current and writable(current):
         return
-    if not current and writable(os.path.join(os.path.dirname(os.path.abspath(__file__)), "__pycache__")):
-        return
+    if not current:  # numba's own fallbacks: next to the source, then the user's cache directory
+        if writable(os.path.join(os.path.dirname(os.path.abspath(__file__)), "__pycache__")):
+            return
+        try:
+            from numba.misc.appdirs import AppDirs
+
+            if writable(AppDirs(appname="numba", appauthor=False).user_cache_dir):
+                return
+        except ImportError:  # pragma: no cover - layout of other numba versions
+            pass
     try:
         alt = tempfile.mkdtemp(prefix="alphaswarm-numba-")  # 0700, unique
     except OSError:

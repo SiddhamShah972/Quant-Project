@@ -227,7 +227,7 @@ All agents communicate only through publish/subscribe message buses. Every messa
 
 ```bash
 pip install -e ".[dev]"          # numpy, pandas, numba; extras: [fast] [llm] [yahoo] [parquet]
-pytest                           # 153 tests
+pytest                           # 160 tests
 alphaswarm bench                 # measure this machine: CPU backends, GPU if present, live latency
 alphaswarm dashboard --state runs/realtime   # live browser dashboard at http://127.0.0.1:8765
 alphaswarm halt --state runs/realtime        # kill switch (see Pre-trade controls); alphaswarm resume to undo

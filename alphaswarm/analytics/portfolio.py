@@ -24,6 +24,13 @@ class PortfolioSpec:
     halflife: float
     risk: dict | None = None  # RiskConfig fields; None = gross-1 book without overlay
 
+    def __post_init__(self):
+        if not self.factors or len(self.factors) != len(self.weights):
+            raise ValueError(f"portfolio spec needs one weight per factor ({len(self.factors)} factors, "
+                             f"{len(self.weights)} weights)")
+        if not all(np.isfinite(w) for w in self.weights) or not np.isfinite(self.halflife) or self.halflife < 0:
+            raise ValueError("portfolio spec weights and halflife must be finite (halflife >= 0)")
+
     def to_dict(self) -> dict:
         d = {"factors": self.factors, "weights": [float(w) for w in self.weights],
              "method": self.method, "halflife": float(self.halflife)}

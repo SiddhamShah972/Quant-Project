@@ -175,7 +175,6 @@ def test_deployment_rules(tmp_path, history):
         pilot.kb.add_factor(r)
     spec = lambda fs: {"factors": fs, "weights": [1 / len(fs)] * len(fs), "method": "equal", "halflife": 0.0,  # noqa
                        "universe": {}, "backtest": {}}
-    dep = next(a for a in pilot.agents if a.name == "deployment")
 
     def research(chal_sr, champ_sr, fs=("neg(ts_sum(returns, 5))",)):
         pilot.bus.publish(PTopics.RESEARCH_COMPLETED, "test", {

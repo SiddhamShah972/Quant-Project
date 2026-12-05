@@ -24,7 +24,7 @@ from typing import Callable
 import numpy as np
 
 from .alerts import Alerter
-from .security import AuditLog, load_key, secure_state_dir
+from .security import load_key, open_audit, secure_state_dir
 from .agents.operations import (
     DataAgent,
     DeploymentAgent,
@@ -94,7 +94,7 @@ class _Lock:
 
 class Autopilot:
     def __init__(self, cfg: RunConfig, history: MarketPanel | None = None, llm_client=None, loader=None):
-        self.cfg = cfg
+        self.cfg = cfg.validate()
         set_periods_per_year(cfg.backtest.bars_per_year)
         self.state_dir = secure_state_dir(cfg.state_dir, cfg.security.private_state)
         self._lock = _Lock(self.state_dir / ".autopilot.lock")
@@ -110,8 +110,8 @@ class Autopilot:
             self.p = PipelineContext(cfg=cfg, kb=self.kb, feed=self.feed, state=self.state,
                                      state_dir=self.state_dir, llm_client=llm_client,
                                      alerts=Alerter(cfg.alerts, self.state_dir, "autopilot"),
-                                     audit=AuditLog(self.state_dir / "audit.log", key) if cfg.security.audit_log
-                                     else None, signing_key=key)
+                                     audit=open_audit(self.state_dir, key) if cfg.security.audit_log else None,
+                                     signing_key=key)
             self.agents = [cls(self.bus, self.p) for cls in
                            (DataAgent, MonitorAgent, ResearchDirector, DeploymentAgent, ExecutionAgent)]
             self.cycle_log: list[dict] = []

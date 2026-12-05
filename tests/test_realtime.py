@@ -134,7 +134,6 @@ def test_replay_trades_every_bar_forward_only(replay_run, market):
     rows = read_track_record(eng.state_dir)
     assert len(rows) > 150
     dates = [str(d) for d in market.dates]
-    r = market.returns()
     for row in rows[:60]:
         i, k = dates.index(row["signal_date"]), dates.index(row["realized_date"])
         assert k == i + 1 + eng.delay, "position decided at t earns the return of t+1+delay"

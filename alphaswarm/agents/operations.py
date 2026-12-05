@@ -32,7 +32,7 @@ from typing import Any
 import numpy as np
 
 from ..analytics.backtest import BacktestConfig, Backtester, borrow_per_bar
-from ..analytics.metrics import max_drawdown, sharpe, summarize_returns
+from ..analytics.metrics import sharpe, summarize_returns
 from ..analytics.portfolio import PortfolioSpec
 from ..bus import Message, MessageBus
 from ..config import RunConfig

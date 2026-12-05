@@ -1,0 +1,108 @@
+"""Bug fixes found in review: config values validated, specs checked, annualisation, alert worker shutdown."""
+
+import json
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from alphaswarm.analytics.portfolio import PortfolioSpec
+from alphaswarm.config import AlertsConfig, RunConfig
+
+
+def test_config_values_are_validated_all_at_once():
+    RunConfig().validate()
+    with pytest.raises(ValueError) as e:
+        RunConfig.from_dict({"portfolio": {"methods": [], "halflives": [-1]}, "backtest": {"cost_bps": -1},
+                             "limits": {"max_turnover": -0.1}, "compute": {"cpu": "fpga"},
+                             "risk": {"model_window": 3, "model_factors": 5}})
+    msg = str(e.value)
+    for part in ("portfolio.methods", "portfolio.halflives", "backtest.cost_bps", "limits.max_turnover",
+                 "compute.cpu", "risk.model_window"):
+        assert part in msg, part
+    with pytest.raises(ValueError, match="unknown setting"):
+        RunConfig.from_dict({"critic": {"min_dsr_typo": 0.5}})
+
+
+def test_engines_refuse_invalid_settings_made_in_code(tmp_path):
+    from alphaswarm.data.synthetic import SyntheticConfig, generate_market
+    from alphaswarm.realtime import RealtimeEngine
+
+    cfg = RunConfig()
+    cfg.state_dir = str(tmp_path)
+    cfg.realtime.poll_seconds = 0
+    with pytest.raises(ValueError, match="poll_seconds"):
+        RealtimeEngine(cfg, history=generate_market(SyntheticConfig(n_assets=20, n_days=100, seed=1)))
+    assert not (tmp_path / ".autopilot.lock").exists() or open(tmp_path / ".autopilot.lock").read() == ""
+
+
+def test_portfolio_spec_needs_one_weight_per_factor():
+    with pytest.raises(ValueError, match="one weight per factor"):
+        PortfolioSpec.from_dict({"factors": ["a", "b"], "weights": [1.0], "method": "equal", "halflife": 0})
+    with pytest.raises(ValueError):
+        PortfolioSpec(["a"], [float("nan")], "equal", 0.0)
+    with pytest.raises(ValueError):
+        PortfolioSpec([], [], "equal", 0.0)
+
+
+def test_dashboard_annualises_with_the_books_own_bar_frequency(tmp_path):
+    from alphaswarm.dashboard import collect
+
+    rows = ["signal_date,realized_date,gross,cost,net,turnover,exposure,n_long,n_short,version,scale"]
+    for i in range(100):
+        net = 0.001 if i % 3 else -0.0005
+        rows.append(f"t{i:03d},t{i + 1:03d},{net},0,{net},0.1,1,10,10,1,1")
+    (tmp_path / "track_record.csv").write_text("\n".join(rows) + "\n")
+    daily = collect(tmp_path)["track"]["stats"]["sharpe"]
+    (tmp_path / "config.json").write_text(json.dumps({"backtest": {"bars_per_year": 98280}}))
+    minute = collect(tmp_path)["track"]["stats"]["sharpe"]
+    assert minute == pytest.approx(daily * (98280 / 252) ** 0.5)
+
+
+def test_status_annualises_with_the_books_own_bar_frequency(tmp_path, capsys):
+    from alphaswarm.analytics.metrics import periods_per_year, set_periods_per_year
+    from alphaswarm.cli import main
+
+    (tmp_path / "realtime_state.json").write_text(json.dumps({
+        "bars": 1, "last_ts": "x", "champions": [], "risk": {"scale": 1.0},
+        "research": {"runs": 0, "every": 20, "last_bar": None}, "latency_ms": {}}))
+    (tmp_path / "config.json").write_text(json.dumps({"backtest": {"bars_per_year": 98280}}))
+    try:
+        assert main(["status", "--state", str(tmp_path)]) == 0
+        assert periods_per_year() == 98280
+    finally:
+        set_periods_per_year(252)
+
+
+def test_alert_worker_survives_a_close_that_times_out(tmp_path, monkeypatch):
+    """close() gives up waiting on a slow webhook; the worker must still finish cleanly."""
+    errors = []
+    monkeypatch.setattr(threading, "excepthook", lambda args: errors.append(args.exc_value))
+
+    class Slow(BaseHTTPRequestHandler):
+        def do_POST(self):
+            time.sleep(0.6)
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Slow)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        from alphaswarm.alerts import Alerter
+
+        al = Alerter(AlertsConfig(webhook_url=f"http://127.0.0.1:{srv.server_address[1]}/", events=("x", "y")),
+                     tmp_path, "test")
+        worker = al._worker
+        al.notify("x", {})
+        al.notify("y", {})
+        al.close(timeout=0.1)  # gives up while the first post is still in flight
+        worker.join(5)
+        assert not worker.is_alive() and errors == [] and al.sent == 2
+    finally:
+        srv.shutdown()
+        srv.server_close()

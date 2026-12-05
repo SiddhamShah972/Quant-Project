@@ -15,9 +15,9 @@ import math
 
 import numpy as np
 
-from .analytics.backtest import BacktestConfig, Backtester, smooth_weights
+from .analytics.backtest import BacktestConfig, Backtester
 from .analytics.metrics import finite, periods_per_year, set_periods_per_year, sharpe
-from .analytics.portfolio import PortfolioSpec, book_weights, combine, factor_signal
+from .analytics.portfolio import PortfolioSpec, book_weights, factor_signal
 from .data.panel import MarketPanel, UniverseConfig, build_universe
 from .expr.evaluator import Evaluator
 from .expr.ops import EvalContext
@@ -133,7 +133,7 @@ def health_table(records, panel: MarketPanel, ev: Evaluator, bt: Backtester, win
         # genuinely out-of-sample evidence there is).
         expected = 0.5 * max(float(rec.validation.get("sharpe") or 0.0), 0.0)
 
-        def z_score(x):
+        def z_score(x, expected=expected):
             n = int(np.isfinite(x).sum())
             sr = sharpe(x)
             return ((sr - expected) / math.sqrt(periods_per_year() / n), sr) if n >= 20 and np.isfinite(sr) else (0.0, sr)

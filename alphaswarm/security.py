@@ -35,7 +35,7 @@ from .config import SecurityConfig
 log = logging.getLogger("alphaswarm.security")
 
 __all__ = ["load_key", "canonical", "file_sha256", "seal_manifest", "verify_manifest", "AuditLog", "verify_audit",
-           "verify_state", "spec_digest", "MIN_KEY_CHARS", "secure_state_dir", "posture"]
+           "verify_state", "spec_digest", "MIN_KEY_CHARS", "secure_state_dir", "posture", "open_audit"]
 
 MIN_KEY_CHARS = 32
 
@@ -212,11 +212,33 @@ class AuditLog:
             self._fh = None
 
 
+def _read_track(sd: Path) -> list[dict]:
+    track = sd / "track_record.csv"
+    if not track.exists():
+        return []
+    with open(track, newline="", encoding="utf-8") as fh:
+        return list(csv.DictReader(fh))
+
+
+def open_audit(state_dir, key: bytes | None = None) -> AuditLog:
+    """The book's audit log. A book that already has history when its log is created gets a baseline entry
+    (row count and hash of the existing track record), so that history is checked too from then on."""
+    sd = Path(state_dir)
+    path = sd / "audit.log"
+    new = not path.exists() or path.stat().st_size == 0
+    audit = AuditLog(path, key)
+    if new:
+        rows = _read_track(sd)
+        if rows:
+            audit.append("baseline", {"track_rows": len(rows), "track_sha256": hashlib.sha256(canonical(rows)).hexdigest()})
+    return audit
+
+
 def verify_audit(path, key: bytes | None = None) -> dict:
     """Walk the chain. Returns ``{ok, entries, keyed, problems, pnl_rows, last_orders}``."""
     path = Path(path)
     out = {"ok": True, "entries": 0, "keyed": False, "unsigned_prefix": 0, "problems": [], "pnl_rows": [],
-           "last_orders": None}
+           "last_orders": None, "baseline": None}
     if not path.exists():
         out.update(ok=False, problems=["no audit log"])
         return out
@@ -251,6 +273,11 @@ def verify_audit(path, key: bytes | None = None) -> dict:
             out["entries"] += 1
             if e.get("kind") == "pnl":
                 out["pnl_rows"].append(e["data"])
+            elif e.get("kind") == "baseline":
+                if out["entries"] == 1 and out["baseline"] is None:
+                    out["baseline"] = e["data"]
+                else:
+                    out["problems"].append(f"line {n}: a baseline may only be the first entry")
             elif e.get("kind") == "orders":
                 out["last_orders"] = e["data"]
             if len(out["problems"]) > 20:
@@ -267,18 +294,19 @@ def verify_state(state_dir, key: bytes | None = None) -> dict:
     sd = Path(state_dir)
     rep = verify_audit(sd / "audit.log", key)
     problems = list(rep["problems"])
-    track = sd / "track_record.csv"
-    rows = []
-    if track.exists():
-        with open(track, newline="", encoding="utf-8") as fh:
-            rows = list(csv.DictReader(fh))
+    rows = _read_track(sd)
     logged = rep["pnl_rows"]
+    base = rep["baseline"] or {}
+    n0 = int(base.get("track_rows", 0))
+    if n0:  # rows written before the audit log existed: checked against the baseline snapshot
+        if len(rows) < n0 or hashlib.sha256(canonical(rows[:n0])).hexdigest() != base.get("track_sha256"):
+            problems.append(f"the {n0} track-record rows that predate the audit log were changed")
     if rows or logged:
-        if len(rows) != len(logged):
-            problems.append(f"track_record.csv has {len(rows)} rows, the audit log {len(logged)}")
-        for i, (a, b) in enumerate(zip(rows, logged)):
+        if len(rows) != n0 + len(logged):
+            problems.append(f"track_record.csv has {len(rows)} rows, the audit log accounts for {n0 + len(logged)}")
+        for i, (a, b) in enumerate(zip(rows[n0:], logged)):
             if a != b:
-                problems.append(f"track_record.csv row {i + 1} differs from the audited row (edited)")
+                problems.append(f"track_record.csv row {n0 + i + 1} differs from the audited row (edited)")
                 break
     manifest = sd / "outbox" / "latest_orders.json"
     if manifest.exists():
@@ -292,7 +320,7 @@ def verify_state(state_dir, key: bytes | None = None) -> dict:
             problems.append("latest orders: not in the audit log")
         elif (m.get("seq"), m.get("targets_sha256")) != (lo.get("seq"), lo.get("targets_sha256")):
             problems.append("latest orders: differ from the last audited order batch")
-    rep.update(problems=problems, ok=not problems, track_rows=len(rows))
+    rep.update(problems=problems, ok=not problems, track_rows=len(rows), baseline_rows=n0)
     return rep
 
 

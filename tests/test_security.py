@@ -366,3 +366,40 @@ def test_audit_log_resumes_large_logs_from_the_tail(tmp_path):
     c.close()
     rep = verify_audit(path, KEY)
     assert rep["ok"] and rep["entries"] == 3001
+
+
+def test_books_that_predate_the_audit_log_verify_and_stay_protected(tmp_path, monkeypatch):
+    """Upgrading: existing history is pinned by a baseline entry instead of failing verification forever."""
+    import csv
+
+    from alphaswarm.data.synthetic import SyntheticConfig, generate_market
+    from alphaswarm.realtime import RealtimeEngine
+    from alphaswarm.security import verify_state
+    from alphaswarm.streams import ReplayStream
+
+    monkeypatch.setenv("ALPHASWARM_SIGNING_KEY", KEY.decode())
+    m = generate_market(SyntheticConfig(n_assets=60, n_days=500, seed=3))
+    cfg = _engine_cfg(tmp_path)
+    cfg.security.audit_log = False  # an older version: no audit log
+    eng = RealtimeEngine(cfg, history=m.slice(0, 450))
+    eng.state["research"]["every"] = 10**6
+    eng._deploy("promoted", SPEC, "test")
+    eng.run(ReplayStream(m, 450, stop=470))
+    old_rows = len(list(csv.DictReader(open(tmp_path / "track_record.csv"))))
+    assert old_rows > 10 and not (tmp_path / "audit.log").exists()
+
+    eng = RealtimeEngine(_engine_cfg(tmp_path), history=m.slice(0, 470))  # upgraded
+    eng.run(ReplayStream(m, 470, stop=480))
+    rep = verify_state(tmp_path, KEY)
+    assert rep["ok"], rep["problems"]
+    assert rep["baseline_rows"] == old_rows and rep["track_rows"] > old_rows
+
+    track = tmp_path / "track_record.csv"
+    rows = list(csv.DictReader(open(track)))
+    rows[2]["net"] = "0.0900000000"  # doctor a row from before the upgrade
+    with open(track, "w", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    rep = verify_state(tmp_path, KEY)
+    assert not rep["ok"] and any("predate" in p for p in rep["problems"])

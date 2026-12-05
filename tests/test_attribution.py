@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from alphaswarm.analytics.attribution import attribute, capacity_curve, ic_decay, impact_costs, style_returns
-from alphaswarm.analytics.portfolio import PortfolioSpec, portfolio_run
+from alphaswarm.analytics.portfolio import portfolio_run
 from alphaswarm.data.synthetic import SyntheticConfig, generate_market
 from alphaswarm.live import build_stack
 
