@@ -159,6 +159,8 @@ def read_corporate_actions(folder: str | Path):
     files = sorted(Path(folder).glob("[Bb][Cc]*.csv")) if Path(folder).is_dir() else []
     rows = []
     for f in files:
+        if f.stat().st_size == 0:  # NSE publishes an empty file on some days (10 Jan 2022): no actions
+            continue
         try:
             # NSE's files occasionally carry a broken line (a name split over two lines): skip that row only
             df = pd.read_csv(f, dtype=str, on_bad_lines="skip", engine="python")

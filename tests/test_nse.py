@@ -192,6 +192,7 @@ def test_corporate_action_files_with_either_date_format_and_broken_lines(tmp_pat
                                            "EQ,BAD,Broken, \n, , ,x,y,z,1,2,3,4,5\n")
     (tmp_path / "Bc031125.csv").write_text(head + "EQ,BEML,BEML Ltd,2025-11-03, , ,2025-11-03, , ,"
                                                   "FVSPLT FRM RS 10 TO RS 5\n")
+    (tmp_path / "Bc100122.csv").write_bytes(b"")  # NSE serves an empty file on some days
     a = read_corporate_actions(tmp_path).set_index("ticker")
     assert a.loc["AAA", "ex_date"] == pd.Timestamp("2024-02-01") and a.loc["AAA", "factor"] == 0.5
     assert a.loc["BEML", "ex_date"] == pd.Timestamp("2025-11-03") and a.loc["BEML", "factor"] == 0.5
