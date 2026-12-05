@@ -24,6 +24,7 @@ from typing import Callable
 import numpy as np
 
 from .alerts import Alerter
+from .execution import ExecutionTracker, SimulatedBroker, execution_section
 from .security import load_key, open_audit, secure_state_dir
 from .agents.operations import (
     DataAgent,
@@ -112,6 +113,12 @@ class Autopilot:
                                      alerts=Alerter(cfg.alerts, self.state_dir, "autopilot"),
                                      audit=open_audit(self.state_dir, key) if cfg.security.audit_log else None,
                                      signing_key=key)
+            self.p.execution = ExecutionTracker(self.state_dir, cfg.execution, cfg.autopilot.capital,
+                                                cfg.backtest.cost_bps, audit=self.p.audit, on_event=self.p.event)
+            if cfg.execution.simulate_fills_bps >= 0:
+                self.p.broker = SimulatedBroker(self.state_dir, self.p.execution.dir, cfg.execution.simulate_fills_bps,
+                                                seed=cfg.search.seed)
+            cfg.backtest.cost_bps = self.p.execution.cost_bps()  # the measured cost, when learning is on
             self.agents = [cls(self.bus, self.p) for cls in
                            (DataAgent, MonitorAgent, ResearchDirector, DeploymentAgent, ExecutionAgent)]
             self.cycle_log: list[dict] = []
@@ -275,6 +282,8 @@ def write_autopilot_report(ap: Autopilot) -> Path:
         w(f"From {rows[0]['signal_date']} to {rows[-1]['signal_date']}. Daily detail: `track_record.csv`.")
     else:
         w("No realised days yet (the first positions are valued once the next prices arrive).")
+    for line in execution_section(ap.p.execution, ap.p.broker is not None):
+        w(line)
     w("")
     w("## Portfolio in force")
     w("")

@@ -114,10 +114,25 @@ class AlertsConfig:
     events: tuple = ("kill_switch", "kill_switch_released", "halted", "promoted", "pruned", "retired", "derisk",
                      "rerisk", "research_failed", "execution_error", "agent_error", "engine_error",
                      "engine_started", "engine_stopped", "limits_binding", "feed_stale", "feed_resumed",
-                     "bar_rejected", "incomplete_bar")
+                     "bar_rejected", "incomplete_bar", "reconciliation_break", "reconciliation_ok",
+                     "fills_overdue", "fills_rejected", "cost_model_updated")
     min_interval_seconds: float = 300.0  # per event kind: at most one alert in this many seconds
     timeout_seconds: float = 5.0
     retries: int = 2
+
+
+@dataclass
+class ExecutionConfig:
+    """Execution feedback from your OMS: fills, reconciliation, cost analysis (see alphaswarm/execution.py)."""
+
+    fills_dir: str = ""  # where the OMS drops fill files (default: <state_dir>/fills)
+    recon_tolerance: float = 0.05  # |actual - target| summed over names, as a share of capital, that is a break
+    recon_patience: int = 3  # consecutive checks before alerting (fills take time to arrive)
+    learn_costs: bool = False  # use the measured trading cost in research and the paper book
+    min_fills: int = 50  # fills needed before a measured cost is used
+    prior_fills: int = 200  # weight of the configured cost, in fills, when blending with the measured one
+    max_cost_multiple: float = 5.0  # the learned cost stays within [configured / m, configured * m]
+    simulate_fills_bps: float = -1.0  # >= 0: a simulated broker fills every order at this slippage (demo, tests)
 
 
 @dataclass
@@ -217,6 +232,7 @@ class RunConfig:
     risk: RiskConfig = field(default_factory=RiskConfig)
     limits: LimitsConfig = field(default_factory=LimitsConfig)
     alerts: AlertsConfig = field(default_factory=AlertsConfig)
+    execution: ExecutionConfig = field(default_factory=ExecutionConfig)
     security: SecurityConfig = field(default_factory=SecurityConfig)
     llm: LLMConfig = field(default_factory=LLMConfig)
     autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
@@ -349,6 +365,13 @@ def _problems(c: "RunConfig") -> list[str]:
     one_of(cp.cpu, "compute.cpu", {"auto", "numba", "numpy"})
     one_of(cp.gpu, "compute.gpu", {"auto", "on", "off"})
     one_of(cp.gpu_dtype, "compute.gpu_dtype", {"float32", "float64"})
+    ex = c.execution
+    at_least(ex.recon_tolerance, "execution.recon_tolerance", 0)
+    at_least(ex.recon_patience, "execution.recon_patience", 1)
+    at_least(ex.min_fills, "execution.min_fills", 1)
+    at_least(ex.prior_fills, "execution.prior_fills", 0)
+    at_least(ex.max_cost_multiple, "execution.max_cost_multiple", 1)
+    at_least(ex.simulate_fills_bps, "execution.simulate_fills_bps", -1)
     at_least(c.llm.every_n_rounds, "llm.every_n_rounds", 1)
     at_least(c.llm.proposals_per_round, "llm.proposals_per_round", 0)
     return out

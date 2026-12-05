@@ -46,6 +46,10 @@ def _load_cfg(args) -> RunConfig:
         ap.lookback_days = args.lookback
     if getattr(args, "capital", None) is not None and hasattr(ap, "capital"):
         ap.capital = args.capital
+    if getattr(args, "simulate_fills", None) is not None:
+        cfg.execution.simulate_fills_bps = args.simulate_fills
+    if getattr(args, "learn_costs", False):
+        cfg.execution.learn_costs = True
     return cfg.validate()
 
 
@@ -540,6 +544,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int)
     p.add_argument("--llm", action="store_true", help="enable the Claude research agent")
     p.add_argument("--quiet", action="store_true")
+    p.add_argument("--simulate-fills", type=float, metavar="BPS",
+                   help="a simulated broker fills every order at this slippage (demo of the execution feedback loop)")
+    p.add_argument("--learn-costs", action="store_true", help="use measured trading costs in research")
     p.set_defaults(fn=cmd_autopilot)
 
     p = sub.add_parser("realtime", help="event-driven: trade every bar in ms, research in the background")
@@ -554,6 +561,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--every", type=int, default=25, help="print a status line every N bars")
     p.add_argument("--llm", action="store_true")
     p.add_argument("--quiet", action="store_true")
+    p.add_argument("--simulate-fills", type=float, metavar="BPS",
+                   help="a simulated broker fills every order at this slippage (demo of the execution feedback loop)")
+    p.add_argument("--learn-costs", action="store_true", help="use measured trading costs in research")
     p.set_defaults(fn=cmd_realtime)
 
     p = sub.add_parser("alert-test", help="send a test alert to the configured webhook")

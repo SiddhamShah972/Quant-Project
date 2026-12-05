@@ -90,6 +90,19 @@ def _track(sd: Path, max_points: int = 600) -> dict:
     return {"points": pts, "stats": stats}
 
 
+def _execution(sd: Path) -> dict | None:
+    st = _read_json(sd / "execution_state.json")
+    if not st or not st.get("fills"):
+        return None
+    n, tot = _num(st.get("slip_notional")) or 0.0, _num(st.get("notional")) or 0.0
+    slip = (_num(st.get("slippage_x_notional")) or 0.0) / n if n > 0 else None
+    comm = (_num(st.get("commission")) or 0.0) / tot * 1e4 if tot > 0 else None
+    recon = st.get("recon") or {}
+    return {"fills": st.get("fills"), "slippage_bps": slip, "commission_bps": comm,
+            "learned_cost_bps": _num(st.get("learned_cost_bps")), "recon": recon.get("status"),
+            "recon_gap": _num(recon.get("gross_diff"))}
+
+
 def _positions(sd: Path, top: int = 8) -> dict:
     path = sd / "outbox" / "latest_targets.csv"
     out = {"longs": [], "shorts": [], "manifest": _read_json(sd / "outbox" / "latest_orders.json")}
@@ -139,6 +152,7 @@ def collect(state_dir) -> dict:
         "positions": _positions(sd),
         "events": list(reversed((st.get("events") or [])[-25:])),
         "kill": kill_status(sd),
+        "execution": _execution(sd),
         "limits_binding": (st.get("pretrade") or {}).get("binding") or [],
     }
 
@@ -239,6 +253,8 @@ function positions(d) {
  $("#pos").innerHTML = all.length ? p.longs.map(r => row(r, "")).join("") + p.shorts.map(r => row(r, "s")).join("") : `<p class="muted">No orders yet.</p>`;
  const mf = p.manifest; $("#orders").textContent = mf ? `Orders as of ${mf.as_of}: ${mf.n_long} long / ${mf.n_short} short, gross ${num(mf.gross)}, execute ${mf.execute}.` : "";
  if (d.limits_binding && d.limits_binding.length) $("#orders").textContent += ` Limits binding: ${d.limits_binding.join(", ")}.`;
+ const x = d.execution;
+ if (x) $("#orders").textContent += ` Execution: ${x.fills} fills, slippage ${x.slippage_bps == null ? "–" : num(x.slippage_bps, 1) + " bps"}, reconciliation ${x.recon}${x.recon_gap == null ? "" : " (gap " + pct(x.recon_gap) + ")"}.`;
 }
 function portfolio(d) {
  const pf = d.portfolio;

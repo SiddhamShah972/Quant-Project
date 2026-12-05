@@ -95,6 +95,29 @@ Set any of `risk.target_vol`, `risk.beta_neutral` or `risk.max_weight` and the p
 
 All of it appears in the research report under *Capacity*, *Style exposure and residual alpha* and *Alpha decay*.
 
+## Execution feedback: fills, reconciliation, real costs
+
+Orders leave as files; the fills come back the same way. Your OMS or broker bridge drops one CSV per batch of executions into `<state>/fills/`:
+
+```text
+ticker,shares,price,commission,as_of
+AAPL,120,189.42,0.60,2026-12-04
+MSFT,-80,412.10,0.40,2026-12-04
+```
+
+`shares` is signed (+ buy, - sell); `side` + `quantity` also works. `as_of` is copied from the order manifest being filled.
+
+* **Reconciliation.** Actual positions, the sum of all fills, are compared with the targets of the latest orders once the OMS has reported on them. A gap above `execution.recon_tolerance` of capital for `recon_patience` checks raises `reconciliation_break`. Orders left without fills that long raise `fills_overdue`. Both are alerted.
+* **Transaction-cost analysis.** Each fill's slippage against the decision price, plus commission, gives the real cost per unit traded, shown next to the cost the backtests assume.
+* **A cost model that learns.** With `--learn-costs` (`execution.learn_costs`), the measured cost replaces `backtest.cost_bps` for research and the paper book. It is blended with the configured cost and bounded by it. If trading turns out dearer than assumed, research turns toward factors that survive the real cost.
+* **Safe by default.** Fill files are validated like bar files: bad rows are dropped and counted, unreadable files go to `fills/rejected/`, and every file's hash goes into the audit log.
+
+To see the whole loop without a broker, add `--simulate-fills 8`: a simulated broker fills every order with 8 bps of slippage.
+
+```bash
+alphaswarm realtime --replay --replay-start 1500 --speed 20 --simulate-fills 8 --learn-costs
+```
+
 ## Pre-trade controls
 
 The model proposes target weights; the pre-trade controls decide what is sent. They run on the orders themselves, after the risk overlay, in both the real-time engine and the autopilot.
@@ -227,13 +250,15 @@ All agents communicate only through publish/subscribe message buses. Every messa
 
 ```bash
 pip install -e ".[dev]"          # numpy, pandas, numba; extras: [fast] [llm] [yahoo] [parquet]
-pytest                           # 160 tests
+pytest                           # 165 tests
 alphaswarm bench                 # measure this machine: CPU backends, GPU if present, live latency
 alphaswarm dashboard --state runs/realtime   # live browser dashboard at http://127.0.0.1:8765
 alphaswarm halt --state runs/realtime        # kill switch (see Pre-trade controls); alphaswarm resume to undo
 
 # Real time: trade every bar, research in the background (replayed market, 20 bars/s)
 alphaswarm realtime --replay --replay-start 1500 --speed 20
+#   ...with a simulated broker sending fills back (reconciliation, measured costs)
+alphaswarm realtime --replay --replay-start 1500 --speed 20 --simulate-fills 8 --learn-costs
 #   ...live: one CSV/Parquet file per bar dropped into an inbox folder
 alphaswarm realtime --config my_config.toml --inbox data/inbox
 
@@ -273,6 +298,7 @@ alphaswarm init-config > my_config.toml
 | `KILL` | Present only while the kill switch is on (`alphaswarm halt` / `resume`) |
 | `alerts.jsonl` | Every alert raised, whether or not a webhook is configured |
 | `audit.log` | Hash-chained (signed with a key) record of orders, P&L rows, deployments and events |
+| `fills/` (in), `fills.csv`, `execution_state.json` | Fill files from your OMS; ledger of every fill with its slippage; actual positions, measured costs, reconciliation status |
 
 `alphaswarm dashboard --state DIR` reads these files and shows them in a browser, refreshing every 2 seconds. It is read-only, binds to localhost and prints a link with a fresh access token on every start (see [Security](#security)). `--snapshot out.html` writes a self-contained copy to share instead.
 
@@ -372,6 +398,8 @@ Its proposals pass through exactly the same evaluation and critic gates as every
 | `realtime.async_research / research_every_bars / monitor_every_bars` | on / 20 / 5 | Real-time engine cadence |
 | `realtime.rebalance_threshold / live_threads / max_history_bars` | 0 / 1 / 0 | Trade filter, cores for the live path, memory cap |
 | `realtime.stale_after_seconds` | 0 (off) | Alert when the inbox gets no bar for this long (e.g. 120 for minute bars) |
+| `execution.recon_tolerance / recon_patience` | 5% / 3 | Position gap vs. the orders that counts as a break, and checks before alerting |
+| `execution.learn_costs / min_fills / prior_fills` | off / 50 / 200 | Use measured trading costs; fills needed; weight of the configured cost |
 | `compute.cpu / gpu / gpu_dtype` | auto / auto / float32 | Compiled kernels when installed; GPU only if calibration passes |
 | `backtest.bars_per_year` | 252 | Annualisation (98,280 for 1-minute bars) |
 | `backtest.aum / impact_coef` | 0 / 0.1 | Capital for market-impact costs in backtests (0 = fixed costs only); square-root impact coefficient |
@@ -410,6 +438,7 @@ alphaswarm/
   pretrade.py          kill switch and hard pre-trade limits
   alerts.py            webhook alerts and the alert log
   security.py          signed orders, audit log, verification, security posture check
+  execution.py         fills from the OMS, reconciliation, cost analysis, learned costs, simulated broker
   live.py, report.py, cli.py
 docs/how_it_works.html animated visual explainer (open in a browser)
 deploy/gcp/            Cloud Build config, VM start-up script, deploy and GPU-benchmark scripts
@@ -422,7 +451,7 @@ tests/                 operators vs pandas, kernels vs reference, GPU in the CUD
 ## Limitations
 
 * Close-to-close simulation; paper trading assumes fills at the close. Market impact uses a standard square-root model with one coefficient for all names, not a model calibrated to your own fills. Borrow is one flat rate for every name; hard-to-borrow names and recalls are not modelled.
-* Orders are written to files for your OMS; there is no broker connection. Real-time latency is measured inside the engine, not including your data feed or OMS.
+* There is no direct broker API connection: orders go out and fills come back as files, which an OMS or a small broker bridge handles. Real-time latency is measured inside the engine, not including your data feed or OMS.
 * The GPU path is verified for correctness in a simulator but has not been timed on real GPU hardware here; the start-up calibration decides on your machine.
 * Delisting returns are not modelled, and sector membership is static.
 * Point-in-time correctness of extra data columns is the data provider's responsibility.

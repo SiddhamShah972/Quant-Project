@@ -42,6 +42,7 @@ from .analytics.risk import estimate_model, overlay_row, risk_enabled
 from .autopilot import _Lock, _f, _spark
 from .config import RunConfig
 from .data.panel import MarketPanel, UniverseConfig, universe_mask
+from .execution import ExecutionTracker, SimulatedBroker, execution_section, history_ref_price, read_targets
 from .expr.nodes import canonical, lookback, parse, rows_needed, strip_neg
 from .expr.ops import OPS, EvalContext, cs_rank, cs_zscore, grp_demean
 from .live import build_stack, health_table, spec_weights
@@ -468,6 +469,12 @@ class RealtimeEngine:
             self._track_fh = None
             self._kb_dirty = False
             self.bar_log: deque = deque(maxlen=200)
+            # execution feedback: fills from the OMS (or the simulated broker), reconciliation, measured costs
+            self.execution = ExecutionTracker(self.state_dir, cfg.execution, cfg.autopilot.capital,
+                                              cfg.backtest.cost_bps, audit=self.audit, on_event=self._event)
+            self.broker = (SimulatedBroker(self.state_dir, self.execution.dir, cfg.execution.simulate_fills_bps,
+                                           seed=cfg.search.seed) if cfg.execution.simulate_fills_bps >= 0 else None)
+            cfg.backtest.cost_bps = self.execution.cost_bps()  # the measured cost, when learning is on
         except Exception:
             self._lock.release()
             raise
@@ -572,6 +579,9 @@ class RealtimeEngine:
         if bars % max(1, self.cfg.realtime.monitor_every_bars) == 0:
             self._monitor()
         self._schedule_research()
+        if self.broker is not None and orders:
+            self.broker.on_orders()
+        self._execution_feedback(bars)
         if bars % max(1, self.cfg.realtime.checkpoint_every_bars) == 0:
             self.checkpoint()
         self.housekeeping.append(1000 * (time.perf_counter() - t1))
@@ -625,6 +635,20 @@ class RealtimeEngine:
         """The paper book holds what was sent (orders skipped by the trade filter leave it unchanged)."""
         self.state["paper"]["pending"][str(self.hist.last_ts)] = {
             "w": self._held().tolist(), "version": self.version(), "scale": float(self.state["risk"]["scale"])}
+
+    def _execution_feedback(self, bars: int) -> None:
+        """Fills in, reconciliation, measured costs (housekeeping: after the orders are out)."""
+        ex = self.execution
+        pending = ex.pending()
+        if not pending and ex.st["fills"] == 0:
+            return  # no OMS feedback connected
+        if pending:
+            manifest = read_targets(self.state_dir / "outbox")[0] or {}
+            ex.ingest(history_ref_price(self.hist.dates, self.hist.fields["close"], self.hist.index),
+                      default_as_of=manifest.get("as_of"))
+        if pending or bars % max(1, self.cfg.realtime.monitor_every_bars) == 0:
+            ex.reconcile(self.state_dir / "outbox")
+        self.cfg.backtest.cost_bps = ex.cost_bps()
 
     def _realize(self) -> int:
         """Book this bar's return for the position decided ``1 + delay`` bars earlier."""
@@ -928,6 +952,7 @@ def write_realtime_report(eng: RealtimeEngine) -> Path:
                                          ("max_turnover", lim.max_turnover)) if v > 0]
         L.append(f"Limits: {', '.join(on) if on else 'none'} · a limit bound on {pt.get('binding_bars', 0)} bar(s) · "
                  f"halted on {pt.get('halted_bars', 0)} bar(s).")
+    L += execution_section(getattr(eng, "execution", None), getattr(eng, "broker", None) is not None)
     L += ["", "## Portfolio in force", ""]
     if champ:
         L.append(f"Version **{champ['version']}** since {champ['deployed_at']} ({champ['reason']}).")
@@ -937,7 +962,9 @@ def write_realtime_report(eng: RealtimeEngine) -> Path:
         L.append("None yet: flat until background research deploys a portfolio.")
     ev = [e for e in st["events"] if e["kind"] in ("research", "research_failed", "promoted", "pruned", "halted",
                                                    "retired", "derisk", "rerisk", "kill_switch",
-                                                   "kill_switch_released", "limits_binding", "limits_clear")]
+                                                   "kill_switch_released", "limits_binding", "limits_clear",
+                                                   "reconciliation_break", "reconciliation_ok", "fills_overdue",
+                                                   "fills_rejected", "cost_model_updated")]
     if ev:
         L += ["", "## Events", ""]
         for e in ev[-40:]:

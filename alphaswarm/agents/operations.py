@@ -43,6 +43,7 @@ from ..feeds import Feed, FeedExhausted
 from ..live import build_stack, health_table, spec_weights
 from ..memory import KnowledgeBase, atomic_write_json
 from ..pretrade import apply_limits, kill_status, trailing_adv
+from ..execution import history_ref_price, read_targets
 from ..security import seal_manifest, spec_digest
 
 _AUDITED_ORDER_KEYS = ("seq", "as_of", "portfolio_version", "targets_file", "targets_sha256", "gross", "net",
@@ -127,6 +128,8 @@ class PipelineContext:
     info: dict = field(default_factory=dict)  # per-cycle scratchpad for the summary
     alerts: Any = None  # Alerter: notifies a person of important events
     audit: Any = None  # AuditLog: tamper-evident record of orders, P&L, deployments and events
+    execution: Any = None  # ExecutionTracker: fills from the OMS, reconciliation, measured costs
+    broker: Any = None  # SimulatedBroker (demo and tests only)
     signing_key: Any = None  # bytes: signs order manifests and the audit log
 
     # ---- champion helpers -------------------------------------------------
@@ -568,6 +571,15 @@ class ExecutionAgent(PipelineAgent):
             for i in idxs:
                 scale = p.scale_at(dates[i])
                 targets[i] = (version, w[i] * scale, sig[i], uni[i], scale)
+        # execution feedback first: fills for the previous orders, then reconcile against them
+        ex = p.execution
+        if ex is not None and (ex.pending() or ex.st["fills"]):
+            if ex.pending():
+                prev = read_targets(p.state_dir / "outbox")[0] or {}
+                ex.ingest(history_ref_price(panel.dates, panel.close, {a: j for j, a in enumerate(panel.assets)}),
+                          default_as_of=prev.get("as_of"))
+            ex.reconcile(p.state_dir / "outbox")
+            p.cfg.backtest.cost_bps = ex.cost_bps()  # measured cost for research and the paper book, if learning
         # pre-trade controls, date by date: each day's trades start from the previous day's sent book
         kill = kill_status(p.state_dir)
         lim = p.cfg.limits
@@ -602,6 +614,8 @@ class ExecutionAgent(PipelineAgent):
         # (catching up several days, the paper book can be flat already while the OMS is not)
         if latest is not None and (latest[1].any() or latest[5].any() or self._oms_gross() > 0):
             orders = self._write_orders(panel, latest)
+            if p.broker is not None:
+                p.broker.on_orders()  # simulated OMS: fills arrive for the next cycle
         rows = read_track_record(p.state_dir)
         stats = live_stats(rows)
         p.info.update({"orders": orders, "realized_days": len(realized), "live_sharpe": stats.get("sharpe"),
