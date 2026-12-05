@@ -449,11 +449,52 @@ def cmd_bench(args) -> int:
     return 0
 
 
+def cmd_fetch_nse(args) -> int:
+    import datetime as dt
+
+    from .data.nse import import_nse
+    from .data.nse_fetch import fetch_bhavcopies, fetch_sector_list
+
+    end = dt.date.fromisoformat(args.end) if args.end else dt.date.today()
+    start = dt.date.fromisoformat(args.start) if args.start else end - dt.timedelta(days=round(365.25 * args.years))
+    root = Path(args.dir)
+    files = root / "bhavcopy"
+    print(f"downloading NSE bhavcopies and corporate actions {start} to {end} into {root} (official archive; "
+          f"days already downloaded are skipped; the first run takes ~1 minute per month of history)")
+    state = {"n": 0}
+
+    def progress(day, found):
+        state["n"] += 1
+        if state["n"] % 50 == 0:
+            print(f"  ... {day}", flush=True)
+
+    actions = root / "corporate_actions"
+    r = fetch_bhavcopies(start, end, files, pause=args.pause, progress=progress, actions_dir=actions)
+    print(f"downloaded {r['downloaded']} day(s), already had {r['already_had']}, "
+          f"{len(r['holidays'])} weekday holiday(s) or unpublished day(s)")
+    sectors = None
+    if args.sectors:
+        try:
+            sectors = fetch_sector_list(root, args.sectors)
+            print(f"sector list: {sectors}")
+        except Exception as exc:  # sectors improve the research but are not essential
+            print(f"sector list not downloaded ({exc}): continuing without sectors")
+    if args.no_import:
+        return 0
+    s = import_nse([files], args.out, top=args.top, min_days=args.min_days, sectors=sectors, actions=actions)
+    print(f"built {s['out']}: {s['stocks']} stocks x {s['days']} days ({s['first']} to {s['last']}), "
+          f"{s['adjustments']} split/bonus adjustments" + (f", {s['with_sector']} stocks with a sector"
+                                                           if sectors else ""))
+    print(f"next: alphaswarm run --data {s['out']} --config configs/nse.toml --state runs/nse")
+    return 0
+
+
 def cmd_import_nse(args) -> int:
     from .data.nse import import_nse
 
     series = tuple(x.strip().upper() for x in args.series.split(",") if x.strip())
-    r = import_nse(args.paths, args.out, series=series, top=args.top, min_days=args.min_days, sectors=args.sectors)
+    r = import_nse(args.paths, args.out, series=series, top=args.top, min_days=args.min_days, sectors=args.sectors,
+                   actions=args.actions)
     print(f"read {r['files']} file(s): {r['stocks']} stocks x {r['days']} days ({r['first']} to {r['last']}), "
           f"{r['rows']:,} rows")
     print(f"split/bonus adjustments applied: {r['adjustments']}")
@@ -641,6 +682,20 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--state", required=True)
     p.set_defaults(fn=cmd_status)
 
+    p = sub.add_parser("fetch-nse", help="download NSE India daily data from the exchange's archive and build --data")
+    p.add_argument("--years", type=float, default=5.0, help="years of history to download (default 5)")
+    p.add_argument("--start", help="first date YYYY-MM-DD (overrides --years)")
+    p.add_argument("--end", help="last date YYYY-MM-DD (default today)")
+    p.add_argument("--dir", default="data/nse", help="where the downloaded files are kept (default data/nse)")
+    p.add_argument("--out", default="data/nse.csv", help="the table built for --data (default data/nse.csv)")
+    p.add_argument("--top", type=int, default=500, help="keep the N most traded stocks (default 500, 0 = all)")
+    p.add_argument("--min-days", type=int, default=250, help="drop stocks with fewer trading days (default 250)")
+    p.add_argument("--sectors", default="nifty500", help="index whose list gives industries (default nifty500; "
+                                                         "'' to skip)")
+    p.add_argument("--pause", type=float, default=0.6, help="seconds between requests to the archive")
+    p.add_argument("--no-import", action="store_true", help="only download the files")
+    p.set_defaults(fn=cmd_fetch_nse)
+
     p = sub.add_parser("import-nse", help="convert NSE India bhavcopy files (CSV/ZIP) into a --data table")
     p.add_argument("paths", nargs="+", help="bhavcopy files or folders")
     p.add_argument("--out", default="data/nse.csv", help="output CSV (default: data/nse.csv)")
@@ -649,6 +704,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--min-days", type=int, default=60, help="drop stocks with fewer trading days")
     p.add_argument("--sectors", help="NSE index list with industries (e.g. ind_nifty500list.csv): "
                                      "stocks are then compared within their sector")
+    p.add_argument("--actions", help="folder of NSE corporate-action files (Bcddmmyy.csv) for split/bonus "
+                                     "adjustment (fetch-nse downloads them)")
     p.set_defaults(fn=cmd_import_nse)
 
     p = sub.add_parser("init-config", help="print a default TOML config")

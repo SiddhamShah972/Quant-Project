@@ -53,9 +53,7 @@ def _write_days(folder, prices, bonus_day=40, days=DAYS, writers=None):
         rows = []
         for t, p in raw.items():
             c = round(float(p[i]), 2)
-            prev = round(float(p[i - 1]), 2) if i else c
-            if t == "STK1" and i == bonus_day:
-                prev = round(float(raw["STK1"][i - 1]) / 2, 2)  # the exchange quotes the adjusted previous close
+            prev = round(float(p[i - 1]), 2) if i else c  # NSE's previous close is NOT adjusted on an ex-date
             rows.append((t, "EQ", c, c, prev, 1000 + 10 * len(t)))
         rows.append(("JUNKBOND", "N1", 100, 100, 100, 5))  # other series are dropped
         text = writers[i % len(writers)](day, rows)
@@ -64,14 +62,24 @@ def _write_days(folder, prices, bonus_day=40, days=DAYS, writers=None):
                 z.writestr(f"day{i:03d}.csv", text)
         else:
             (folder / f"day{i:03d}.csv").write_text(text)
+    ex = days[bonus_day]
+    ca = folder.parent / "ca"
+    ca.mkdir(exist_ok=True)
+    (ca / f"Bc{days[bonus_day - 2]:%d%m%y}.csv").write_text(  # NSE's corporate-action file, listed in advance
+        "SERIES,SYMBOL,SECURITY,RECORD_DT,BC_STRT_DT,BC_END_DT,EX_DT,ND_STRT_DT,ND_END_DT,PURPOSE\n"
+        f"EQ,STK1,Stock One,{ex:%d/%m/%Y}, , ,{ex:%d/%m/%Y}, , ,BONUS 1:1   \n"
+        f"BE,STK1,Stock One,{ex:%d/%m/%Y}, , ,{ex:%d/%m/%Y}, , ,BONUS 1:1   \n"  # same action, other series
+        f"EQ,STK2,Stock Two,{ex:%d/%m/%Y}, , ,{ex:%d/%m/%Y}, , ,DIV - RS 4 PER SH\n"  # not a share-count change
+        f"EQ,STK3,Stock Three,{ex:%d/%m/%Y}, , ,{ex:%d/%m/%Y}, , ,FV SPLT FRM RS 10 TO RE 1\n")  # prices disagree
 
 
 def test_import_all_layouts_and_adjust_a_bonus(tmp_path):
     prices = _prices()
     _write_days(tmp_path / "bhav", prices)
     (tmp_path / "bhav" / "notes.csv").write_text("hello,world\n1,2\n")  # an unrelated file: skipped, not fatal
-    r = import_nse([tmp_path / "bhav"], tmp_path / "nse.csv")
-    assert r["days"] == len(DAYS) and r["stocks"] == len(prices) and r["adjustments"] == 1
+    r = import_nse([tmp_path / "bhav"], tmp_path / "nse.csv", actions=tmp_path / "ca")
+    assert r["days"] == len(DAYS) and r["stocks"] == len(prices)
+    assert r["adjustments"] == 1, "the bonus once (two series), not the dividend, not the split the prices contradict"
     assert len(r["skipped"]) == 1 and "notes.csv" in r["skipped"][0]
     panel = load_table(tmp_path / "nse.csv")
     j = list(panel.assets).index("STK1")
@@ -106,7 +114,8 @@ def test_cli_import_then_research(tmp_path, capsys):
 
     days = pd.bdate_range("2022-01-03", periods=500)
     _write_days(tmp_path / "bhav", _prices(n=30, days=days), days=days)
-    assert main(["import-nse", str(tmp_path / "bhav"), "--out", str(tmp_path / "nse.csv")]) == 0
+    assert main(["import-nse", str(tmp_path / "bhav"), "--out", str(tmp_path / "nse.csv"),
+                 "--actions", str(tmp_path / "ca")]) == 0
     assert "split/bonus adjustments applied: 1" in capsys.readouterr().out
     assert main(["run", "--data", str(tmp_path / "nse.csv"), "--config", "configs/nse.toml", "--state",
                  str(tmp_path / "st"), "--rounds", "1", "--quiet"]) == 0
@@ -126,3 +135,63 @@ def test_sector_list_is_attached_without_dropping_stocks(tmp_path):
     (tmp_path / "bad.csv").write_text("a,b\n1,2\n")
     with pytest.raises(BhavcopyError):
         import_nse([tmp_path / "bhav"], tmp_path / "nse.csv", sectors=tmp_path / "bad.csv")
+
+
+def test_action_factors_from_nse_descriptions():
+    from alphaswarm.data.nse import action_factor
+
+    assert action_factor("BONUS 4:1") == pytest.approx(0.2)
+    assert action_factor("FV SPLT FRM RS 2 TO RE 1") == pytest.approx(0.5)
+    assert action_factor("FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RS 2/- PER SHARE") == 0.2
+    assert action_factor("CONSOLIDATION FROM RS 1 TO RS 10") == pytest.approx(10.0)
+    assert action_factor("BONUS 3:2") == pytest.approx(0.4)
+    for p in ("DIV - RS 4 PER SH", "INTEREST PAYMENT", "RIGHTS 1:5 @ PREMIUM RS 100", "AGM"):
+        assert action_factor(p) is None
+
+
+def test_unadjusted_without_action_files_is_reported(tmp_path, caplog):
+    _write_days(tmp_path / "bhav", _prices(n=4))
+    r = import_nse([tmp_path / "bhav"], tmp_path / "nse.csv")
+    assert "NOT adjusted" in caplog.text
+    assert r["adjustments"] == 1 and "no corporate action in NSE's files" in caplog.text, "the 50% gap is caught"
+
+
+def _frame(closes, opens=None, ticker="X"):
+    d = pd.bdate_range("2025-01-01", periods=len(closes))
+    return pd.DataFrame({"ticker": ticker, "date": d, "close": closes, "open": opens or closes})
+
+
+def test_demerger_iso_dates_and_unrecorded_splits():
+    from alphaswarm.data.nse import adjust_for_corporate_actions
+
+    # demerger on day 2, listed with NSE's newer ISO ex-date: the opening gap is the value spun off
+    df = _frame([100.0, 101.0, 62.0, 63.0], [100.0, 101.0, 60.6, 62.0])
+    acts = pd.DataFrame({"ticker": ["X"], "ex_date": [pd.Timestamp("2025-01-03")], "factor": [np.nan],
+                         "purpose": ["DEMERGER"]})
+    out, n = adjust_for_corporate_actions(df, acts)
+    r = out["adj_close"].pct_change().to_numpy()
+    assert n == 1 and abs(r[2] - (62 / 60.6 - 1)) < 1e-9, "the ex-day return is the move after the open"
+
+    # a 1:5 split missing from NSE's files (as Shriram Finance's was): an 80% gap is not a crash
+    df = _frame([2830.0, 2810.0, 532.0, 540.0], [2830.0, 2810.0, 566.0, 532.0])
+    out, n = adjust_for_corporate_actions(df, None)
+    r = out["adj_close"].pct_change().to_numpy()
+    assert n == 1 and abs(r[2] - (532 / (2810 * 0.2) - 1)) < 1e-9, "inferred at the standard 1/5 ratio"
+
+    # a real 25% fall (possible for stocks without a price band) is left alone
+    df = _frame([100.0, 100.0, 75.0], [100.0, 100.0, 76.0])
+    out, n = adjust_for_corporate_actions(df, None)
+    assert n == 0 and out["adj_close"].iloc[2] == 75.0
+
+
+def test_corporate_action_files_with_either_date_format_and_broken_lines(tmp_path):
+    from alphaswarm.data.nse import read_corporate_actions
+
+    head = "SERIES,SYMBOL,SECURITY,RECORD_DT,BC_STRT_DT,BC_END_DT,EX_DT,ND_STRT_DT,ND_END_DT,PURPOSE\n"
+    (tmp_path / "Bc310124.csv").write_text(head + "EQ,AAA,A Ltd,01/02/2024, , ,01/02/2024, , ,BONUS 1:1\n"
+                                           "EQ,BAD,Broken, \n, , ,x,y,z,1,2,3,4,5\n")
+    (tmp_path / "Bc031125.csv").write_text(head + "EQ,BEML,BEML Ltd,2025-11-03, , ,2025-11-03, , ,"
+                                                  "FVSPLT FRM RS 10 TO RS 5\n")
+    a = read_corporate_actions(tmp_path).set_index("ticker")
+    assert a.loc["AAA", "ex_date"] == pd.Timestamp("2024-02-01") and a.loc["AAA", "factor"] == 0.5
+    assert a.loc["BEML", "ex_date"] == pd.Timestamp("2025-11-03") and a.loc["BEML", "factor"] == 0.5

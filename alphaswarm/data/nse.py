@@ -10,16 +10,18 @@ importer at the files or the folder (CSV or ZIP). Three layouts are recognised:
 * the full bhavcopy          ``sec_bhavdata_full_08072024.csv`` (adds average price and delivery %)
 
 Splits and bonuses: bhavcopy prices are not adjusted, so a 1:1 bonus looks like
-a 50% crash. On the ex-date the exchange quotes the *adjusted* previous close,
-so ``prev_close / yesterday's close`` is exactly the adjustment factor; prices
-before the ex-date are scaled by it (``adj_close``), which makes returns right
-without a corporate-actions file.
+a 50% crash (and the file's "previous close" is not adjusted either). NSE lists
+every corporate action with its ex-date in the daily ``Bcddmmyy.csv`` file of its
+"PR" archive (``fetch-nse`` downloads them). Bonuses, splits and consolidations
+from those files scale the prices before each ex-date (``adj_close``), after a
+check that the action matches the prices.
 """
 
 from __future__ import annotations
 
 import io
 import logging
+import re
 import zipfile
 from pathlib import Path
 
@@ -97,11 +99,15 @@ def read_bhavcopy(path: str | Path, series: tuple[str, ...] = ("EQ",)):
     return pd.concat(out, ignore_index=True)
 
 
+_NOT_BHAVCOPY = re.compile(r"(?i)^(bc\d{6}\.csv|ind_.*list\.csv)$")  # corporate actions, index lists
+
+
 def _expand(paths) -> list[Path]:
     files = []
     for p in map(Path, paths):
         if p.is_dir():
-            files += sorted(f for f in p.rglob("*") if f.suffix.lower() in (".csv", ".zip") and f.is_file())
+            files += sorted(f for f in p.rglob("*") if f.suffix.lower() in (".csv", ".zip") and f.is_file()
+                            and not _NOT_BHAVCOPY.match(f.name))
         elif p.exists():
             files.append(p)
         else:
@@ -109,29 +115,145 @@ def _expand(paths) -> list[Path]:
     return files
 
 
-def adjust_for_corporate_actions(df, tolerance: float = 0.011):
-    """Add ``adj_close``: closes scaled so that returns across splits and bonuses are right.
+_BONUS = re.compile(r"BONUS\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)")
+_FACE = re.compile(r"(SPLT|SPLIT|SUB[- ]?DIVISION|CONSOLIDATION|CONSOLDN|CONSOL)\D*?(?:RS|RE|INR)\.?\s*(\d+(?:\.\d+)?)"
+                   r"\D*?(?:TO|-)\D*?(?:RS|RE|INR)\.?\s*(\d+(?:\.\d+)?)")
 
-    On an ex-date the exchange's previous close differs from the actual previous
-    close by the adjustment factor; ordinary days differ by nothing (``tolerance``
-    allows for a paisa of rounding). Returns (frame, number of adjustments found).
+
+def action_factor(purpose: str) -> float | None:
+    """Price factor of one corporate action from NSE's description; None if it does not change the share count.
+
+    ``BONUS 4:1`` (4 new for 1 held): prices before the ex-date x 1/5. ``FV SPLT FRM RS 2 TO RE 1``: x 1/2.
+    A consolidation from Rs 1 to Rs 10: x 10. Dividends and rights are not share-count changes here.
     """
+    p = " ".join(str(purpose).upper().split())
+    f = 1.0
+    hit = False
+    for m in _BONUS.finditer(p):
+        new, held = float(m.group(1)), float(m.group(2))
+        if new > 0 and held > 0:
+            f *= held / (new + held)
+            hit = True
+    m = _FACE.search(p)
+    if m:
+        old, new = float(m.group(2)), float(m.group(3))
+        if old > 0 and new > 0 and old != new:
+            f *= new / old
+            hit = True
+    return f if hit else None
+
+
+def _ex_date(text):
+    """NSE wrote ex-dates as 03/11/2025 for years and switched to 2025-11-03 in late 2025."""
+    import pandas as pd
+
+    t = str(text).strip()
+    fmt = "%Y-%m-%d" if re.match(r"^\d{4}-\d{2}-\d{2}$", t) else "%d/%m/%Y"
+    return pd.to_datetime(t, format=fmt, errors="coerce")
+
+
+def read_corporate_actions(folder: str | Path):
+    """(ticker, ex_date, factor, purpose) from NSE's daily ``Bcddmmyy.csv`` files, one row per action."""
+    import pandas as pd
+
+    files = sorted(Path(folder).glob("[Bb][Cc]*.csv")) if Path(folder).is_dir() else []
+    rows = []
+    for f in files:
+        try:
+            # NSE's files occasionally carry a broken line (a name split over two lines): skip that row only
+            df = pd.read_csv(f, dtype=str, on_bad_lines="skip", engine="python")
+        except (ValueError, UnicodeDecodeError):
+            log.warning("unreadable corporate-action file %s: skipped", f.name)
+            continue
+        df.columns = [str(c).strip().upper() for c in df.columns]
+        if not {"SYMBOL", "EX_DT", "PURPOSE"} <= set(df.columns):
+            continue
+        for sym, ex, purpose in zip(df["SYMBOL"], df["EX_DT"], df["PURPOSE"]):
+            fac = action_factor(purpose)
+            if fac is None and "DEMERGER" in str(purpose).upper():
+                fac = np.nan  # the spun-off value is read from the prices on the ex-date
+            elif fac is None:
+                continue
+            ex = _ex_date(ex)
+            if pd.notna(ex) and isinstance(sym, str):
+                rows.append((sym.strip(), ex, fac, " ".join(str(purpose).split())))
+    out = pd.DataFrame(rows, columns=["ticker", "ex_date", "factor", "purpose"])
+    # the same action is listed on several days and for several series: count it once
+    return out.drop_duplicates(["ticker", "ex_date", "purpose"]).reset_index(drop=True)
+
+
+# price factors of common bonuses (b new for h held: h/(b+h)), splits (1/k) and consolidations (k)
+_CLEAN = np.array(sorted({h / (b + h) for b in range(1, 11) for h in range(1, 11)} | {1 / k for k in range(2, 11)}
+                         | {float(k) for k in range(2, 11)}))
+GAP = 0.6  # an overnight fall below 60% (or rise above 1/0.6) of the last close needs a corporate action
+
+
+def _clean_ratio(g: float, tol: float = 0.05) -> float | None:
+    i = int(np.argmin(np.abs(np.log(_CLEAN / g))))
+    return float(_CLEAN[i]) if abs(np.log(_CLEAN[i] / g)) < tol else None
+
+
+def adjust_for_corporate_actions(df, actions=None):
+    """Add ``adj_close``: closes before each split, bonus or demerger scaled so that returns across it are right.
+
+    * ``actions`` (from :func:`read_corporate_actions`) are applied after a check against the prices:
+      an action is used only if it explains the gap between the previous close and the ex-date's open
+      better than no adjustment (a misparsed or postponed action is skipped with a warning);
+    * a demerger's factor is the ex-date's opening gap (the value moved into the new company's shares);
+    * NSE's files miss some actions, so an overnight gap beyond 40% with no action recorded (Indian price
+      bands make such gaps impossible without one) is treated as one: at the nearest standard split/bonus
+      ratio when it matches, else at the gap itself; each such inference is logged.
+
+    Returns (frame, number of adjustments applied).
+    """
+    import pandas as pd
+
     df = df.sort_values(["ticker", "date"]).reset_index(drop=True)
     df["adj_close"] = df["close"]
-    if "prev_close" not in df.columns:
-        log.warning("no previous-close column: prices are not adjusted for splits and bonuses")
-        return df, 0
+    factor = pd.Series(1.0, index=df.index)
+    applied = 0
+    ref = df["open"].where(df["open"] > 0, df["close"]) if "open" in df.columns else df["close"]
     prev = df.groupby("ticker")["close"].shift(1)
-    factor = (df["prev_close"] / prev).where(
-        prev.notna() & df["prev_close"].notna() & ((df["prev_close"] - prev).abs() > tolerance)
-        & (df["prev_close"] > 0), 1.0)
-    factor = factor.where(np.isfinite(factor) & (factor > 0), 1.0)
-    n = int((factor != 1.0).sum())
+    sessions = np.sort(df["date"].unique())
+    pos = np.searchsorted(sessions, df["date"].to_numpy())
+    prev_pos = np.searchsorted(sessions, df.groupby("ticker")["date"].shift(1).to_numpy())
+    consecutive = (pos - prev_pos == 1) & prev.notna().to_numpy()
+    if actions is not None and not actions.empty:
+        acts = actions.groupby(["ticker", "ex_date"])["factor"].apply(lambda f: np.nan if f.isna().any() else f.prod())
+        for (tic, ex), fac in acts.items():
+            rows = df.index[(df["ticker"] == tic) & (df["date"] >= ex)]
+            if rows.empty or pd.isna(prev.iat[rows[0]]):
+                continue  # outside the downloaded history
+            i = rows[0]
+            pc, r = prev.iat[i], ref.iat[i]
+            if not (pc > 0 and r > 0):
+                continue
+            if np.isnan(fac):  # demerger: the opening gap is the value spun off
+                if r < pc:
+                    factor.iat[i] *= r / pc
+                    applied += 1
+                continue
+            if abs(np.log(r / (pc * fac))) < abs(np.log(r / pc)) or abs(np.log(fac)) < 0.02:
+                factor.iat[i] *= fac
+                applied += 1
+            else:
+                log.warning("%s %s: corporate action (x%.4f) does not match the prices (%.2f -> %.2f): not applied",
+                            tic, ex.date(), fac, pc, r)
+    # safety net: gaps no recorded action explains
+    with np.errstate(divide="ignore", invalid="ignore"):
+        gap = (ref / (prev * factor)).to_numpy()
+    for i in np.flatnonzero(consecutive & np.isfinite(gap) & ((gap < GAP) | (gap > 1 / GAP))):
+        g = float(gap[i])
+        fac = _clean_ratio(g) or g
+        factor.iat[i] *= fac
+        applied += 1
+        log.warning("%s %s: %+.0f%% overnight gap with no corporate action in NSE's files: adjusted as x%.4f%s",
+                    df.at[i, "ticker"], pd.Timestamp(df.at[i, "date"]).date(), 100 * (g - 1), fac,
+                    " (a standard split/bonus ratio)" if fac != g else " (the gap itself)")
     # every price before an ex-date is scaled by that date's factor: reverse cumulative product, excluding today
     g = factor[::-1].groupby(df["ticker"][::-1]).cumprod()[::-1]
-    scale = g / factor
-    df["adj_close"] = df["close"] * scale
-    return df, n
+    df["adj_close"] = df["close"] * (g / factor)
+    return df, applied
 
 
 def read_sector_list(path: str | Path) -> dict[str, str]:
@@ -148,7 +270,7 @@ def read_sector_list(path: str | Path) -> dict[str, str]:
 
 
 def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ",), top: int = 0,
-               min_days: int = 60, sectors: str | Path | None = None) -> dict:
+               min_days: int = 60, sectors: str | Path | None = None, actions: str | Path | None = None) -> dict:
     """Convert bhavcopy files into one long CSV for ``--data``. Returns a summary.
 
     ``sectors``: an NSE index list with each stock's industry. Stocks that are not on
@@ -182,7 +304,11 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ",), top: i
     if top and "turnover" in df.columns:  # the most liquid names: illiquid stocks cannot really be traded
         liquid = df.groupby("ticker")["turnover"].median().nlargest(top).index
         df = df[df["ticker"].isin(liquid)]
-    df, n_adj = adjust_for_corporate_actions(df)
+    acts = read_corporate_actions(actions) if actions else None
+    if acts is None or acts.empty:
+        log.warning("no corporate-action files: prices are NOT adjusted for splits and bonuses "
+                    "(fetch-nse downloads them; or pass --actions)")
+    df, n_adj = adjust_for_corporate_actions(df, acts)
     n_sector = 0
     if sectors:
         smap = read_sector_list(sectors)
