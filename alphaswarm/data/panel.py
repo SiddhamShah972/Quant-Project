@@ -18,6 +18,9 @@ _DEFAULT_UNITS = {
     "close": "price",
     "vwap": "price",
     "volume": "volume",
+    "delivery_value": "value",
+    "fo_oi": "value",
+    "fo_oi_chg": "value",
     "returns": "dimensionless",
 }
 

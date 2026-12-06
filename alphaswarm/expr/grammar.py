@@ -16,9 +16,20 @@ import numpy as np
 from .nodes import Node, canonical, infer_unit, is_degenerate
 from .ops import OPS
 
-__all__ = ["Grammar", "GrammarLimits", "MUTATION_OPERATORS"]
+__all__ = ["Grammar", "GrammarLimits", "MUTATION_OPERATORS", "is_market_field"]
 
 PRIOR_MIN, PRIOR_MAX = 0.1, 8.0
+
+
+def is_market_field(name: str) -> bool:
+    """Market-wide context fields (``mkt_*``) are identical across stocks on a given day.
+
+    Cross-sectional operators (``cs_rank``, ``cs_zscore``, ``cs_demean``) produce constants/NaN on
+    them, additive terms cancel under demeaning, and positive multipliers cancel under daily weight
+    normalisation. They are therefore excluded from cross-sectional factor search and kept in
+    :class:`MarketPanel` as regime inputs for the later ML ranker.
+    """
+    return name.startswith("mkt_")
 
 MUTATION_OPERATORS = (
     "random",
@@ -59,10 +70,11 @@ class Grammar:
             self.op_weights.pop("grp_demean", None)
         # neg is redundant at search time (sign is learned) except inside arithmetic
         self.op_weights["neg"] = min(self.op_weights.get("neg", 0.2), 0.2)
-        for f in self.field_units:
+        searchable = [f for f in self.field_units if not is_market_field(f)]
+        for f in searchable:
             self.field_weights.setdefault(f, 1.0)
         for f in list(self.field_weights):
-            if f not in self.field_units:
+            if f not in self.field_units or is_market_field(f):
                 del self.field_weights[f]
         for w in self.limits.windows:
             self.window_weights.setdefault(int(w), 1.0)
