@@ -1,6 +1,7 @@
 """NSE bhavcopy import: three file layouts, ZIPs, series filter, split/bonus adjustment."""
 
 import zipfile
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -20,16 +21,20 @@ def _prices(seed=0, n=12, days=DAYS):
 
 def _classic(day, rows):
     lines = ["SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,LAST,PREVCLOSE,TOTTRDQTY,TOTTRDVAL,TIMESTAMP,TOTALTRADES,ISIN,"]
-    for t, s, o, c, p, v in rows:
-        lines.append(f"{t},{s},{o},{max(o, c)},{min(o, c)},{c},{c},{p},{v},{v * c},{day:%d-%b-%Y},10,INE000,")
+    for row in rows:
+        t, s, o, c, p, v = row[:6]
+        isin = row[6] if len(row) > 6 else "INE000"
+        lines.append(f"{t},{s},{o},{max(o, c)},{min(o, c)},{c},{c},{p},{v},{v * c},{day:%d-%b-%Y},10,{isin},")
     return "\n".join(lines) + "\n"
 
 
 def _udiff(day, rows):
     lines = ["TradDt,BizDt,Sgmt,Src,FinInstrmTp,FinInstrmId,ISIN,TckrSymb,SctySrs,OpnPric,HghPric,LwPric,ClsPric,"
              "LastPric,PrvsClsgPric,TtlTradgVol,TtlTrfVal"]
-    for t, s, o, c, p, v in rows:
-        lines.append(f"{day:%Y-%m-%d},{day:%Y-%m-%d},CM,NSE,STK,1,INE000,{t},{s},{o},{max(o, c)},{min(o, c)},{c},{c},"
+    for row in rows:
+        t, s, o, c, p, v = row[:6]
+        isin = row[6] if len(row) > 6 else "INE000"
+        lines.append(f"{day:%Y-%m-%d},{day:%Y-%m-%d},CM,NSE,STK,1,{isin},{t},{s},{o},{max(o, c)},{min(o, c)},{c},{c},"
                      f"{p},{v},{v * c}")
     return "\n".join(lines) + "\n"
 
@@ -37,7 +42,8 @@ def _udiff(day, rows):
 def _full(day, rows):  # NSE pads headers and values with spaces
     lines = ["SYMBOL, SERIES, DATE1, PREV_CLOSE, OPEN_PRICE, HIGH_PRICE, LOW_PRICE, LAST_PRICE, CLOSE_PRICE, "
              "AVG_PRICE, TTL_TRD_QNTY, TURNOVER_LACS, NO_OF_TRADES, DELIV_QTY, DELIV_PER"]
-    for t, s, o, c, p, v in rows:
+    for row in rows:
+        t, s, o, c, p, v = row[:6]
         lines.append(f"{t}, {s}, {day:%d-%b-%Y}, {p}, {o}, {max(o, c)}, {min(o, c)}, {c}, {c}, {c}, {v}, "
                      f"{v * c / 1e5:.2f}, 10, {v // 2}, 50.00")
     return "\n".join(lines) + "\n"
@@ -434,6 +440,7 @@ def test_fetch_nse_downloads_one_extra_warmup_year(tmp_path, monkeypatch):
         }
 
     monkeypatch.setattr(nse_fetch, "fetch_bhavcopies", fake_fetch)
+    monkeypatch.setattr(nse_fetch, "fetch_etf_list", lambda folder, **kw: Path(folder) / "eq_etfseclist.csv")
     assert main(["fetch-nse", "--start", "2024-01-01", "--end", "2025-01-01", "--dir", str(tmp_path),
                  "--sectors", "", "--no-import"]) == 0
     assert seen[-1] == (dt.date(2023, 1, 1), dt.date(2025, 1, 1))
@@ -442,3 +449,49 @@ def test_fetch_nse_downloads_one_extra_warmup_year(tmp_path, monkeypatch):
                  "--sectors", "", "--no-import"]) == 0
     expected_req = dt.date(2026, 12, 5) - dt.timedelta(days=round(365.25 * 5))
     assert seen[-1] == (expected_req - dt.timedelta(days=365), dt.date(2026, 12, 5))
+
+
+def test_etf_list_and_inf_isin_dropped_without_touching_gold_companies(tmp_path):
+    days = pd.bdate_range("2024-01-01", periods=30)
+    bhav = tmp_path / "bhav"
+    bhav.mkdir()
+    writers = [_classic, _udiff, _full]
+    equities = ("GOLDIAM", "SKYGOLD", "SHANTIGOLD", "DECNGOLD")
+    listed_etfs = ("LIQUIDBEES", "GOLDBEES", "NIFTYBEES", "SILVERBEES")
+
+    for i, day in enumerate(days):
+        rows = []
+        for t in equities:
+            rows.append((t, "EQ", 200.0, 200.0 + i * 0.1, 200.0, 100_000, "INE001A01012"))
+        # ETFs have 10x larger turnover so they would steal top=4 slots if not excluded before ranking.
+        for t in listed_etfs:
+            rows.append((t, "EQ", 100.0, 100.0, 100.0, 5_000_000, "INE999999999"))  # dropped via ETF list
+        # A delisted/unlisted ETF not on today's ETF list, identified by INF* ISIN on classic/UDiFF days
+        # and also present on full-bhavcopy days (which carry no ISIN column).
+        rows.append(("OLDMFETF", "EQ", 50.0, 50.0, 50.0, 5_000_000, "INF204KB14I2"))
+        (bhav / f"day{i:03d}.csv").write_text(writers[i % len(writers)](day, rows))
+
+    # Direct read_bhavcopy drops INF* ISIN rows when an ISIN column is present.
+    direct_classic = read_bhavcopy(bhav / "day000.csv")
+    assert "OLDMFETF" not in set(direct_classic["ticker"])
+    assert set(equities) <= set(direct_classic["ticker"])
+
+    etf_csv = bhav / "eq_etfseclist.csv"  # also checks _NOT_BHAVCOPY ignores eq_etfseclist.csv inside folder
+    etf_csv.write_text(
+        "Symbol,Underlying Asset,SecurityName,DateofListing,MarketLot,ISINNumber,FaceValue\n"
+        "LIQUIDBEES,Government Securities,NIPINDETFLIQUIDBEES,16-Jul-03,1,INF732E01037,1000\n"
+        "GOLDBEES,Gold,NIPINDETFGOLDBEES,19-Mar-07,1,INF204KB17I5,1\n"
+        "NIFTYBEES,Nifty 50,NIPINDETFNIFTYBEES,08-Jan-02,1,INF204KB14I2,1\n"
+        "SILVERBEES,Silver,NIPINDETFSILVERBEES,24-Jan-22,1,INF204KC1402,1\n"
+    )
+
+    r = import_nse([bhav], tmp_path / "nse.csv", top=4, min_days=20, etfs=etf_csv)
+    assert r["skipped"] == [], "eq_etfseclist.csv in folder must be ignored as non-bhavcopy"
+    assert r["etfs_dropped"] == 5, "4 listed ETFs + 1 INF*-ISIN symbol dropped"
+    panel = load_table(tmp_path / "nse.csv")
+    assert set(panel.assets) == set(equities), "real gold/silver companies kept; all ETFs dropped across all layouts"
+
+    bad = tmp_path / "bad_etfs.csv"
+    bad.write_text("Name,Price\nX,10\n")
+    with pytest.raises(BhavcopyError):
+        import_nse([bhav], tmp_path / "nse.csv", etfs=bad)

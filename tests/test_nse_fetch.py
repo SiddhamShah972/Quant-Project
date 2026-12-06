@@ -117,3 +117,19 @@ def test_corporate_action_files_saved_once_per_session(tmp_path, monkeypatch):
 
     acts = read_corporate_actions(tmp_path / "ca")
     assert list(acts["ticker"]) == ["BAJFINANCE"] and acts["factor"].iloc[0] == pytest.approx(0.2)
+
+
+def test_fetch_etf_list(tmp_path):
+    from alphaswarm.data.nse_fetch import fetch_etf_list
+
+    body = b"Symbol,Underlying Asset,SecurityName\nNIFTYBEES,Nifty 50,NIPINDETFNIFTYBEES\n"
+    arc = FakeArchive({"eq_etfseclist.csv": body})
+    out = fetch_etf_list(tmp_path, opener=arc)
+    assert out == tmp_path / "eq_etfseclist.csv" and out.read_bytes() == body
+    assert all("Mozilla" in q.headers["User-agent"] for q in arc.requests)
+
+    html = FakeArchive({"eq_etfseclist.csv": b"<html><body>Error</body></html>"})
+    with pytest.raises(FetchError):
+        fetch_etf_list(tmp_path / "bad", opener=html)
+    with pytest.raises(FetchError):
+        fetch_etf_list(tmp_path / "missing", opener=FakeArchive({}))

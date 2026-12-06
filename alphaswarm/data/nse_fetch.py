@@ -34,7 +34,7 @@ from .. import fsutil
 
 log = logging.getLogger(__name__)
 
-__all__ = ["fetch_bhavcopies", "fetch_sector_list", "fetch_corporate_actions", "sources_for"]
+__all__ = ["fetch_bhavcopies", "fetch_sector_list", "fetch_etf_list", "fetch_corporate_actions", "sources_for"]
 
 HOST = "https://nsearchives.nseindia.com"
 # NSE's servers refuse requests that do not look like a browser
@@ -238,5 +238,21 @@ def fetch_sector_list(folder: str | Path, index: str = "nifty500", opener=None, 
         raise FetchError(f"NSE has no index list {name}")
     out = Path(folder) / name
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_bytes(data)
+    tmp = out.parent / f".{name}.tmp"
+    tmp.write_bytes(data)
+    fsutil.replace(tmp, out)
+    return out
+
+
+def fetch_etf_list(folder: str | Path, opener=None, timeout: float = 30.0) -> Path:
+    """NSE's official list of listed ETFs (``eq_etfseclist.csv``), for ``import-nse --etfs``."""
+    name = "eq_etfseclist.csv"
+    data = _get(f"{HOST}/content/equities/{name}", timeout, 3, opener)
+    if data is None or b"Symbol" not in data[:400]:
+        raise FetchError(f"NSE has no ETF list {name}")
+    out = Path(folder) / name
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.parent / f".{name}.tmp"
+    tmp.write_bytes(data)
+    fsutil.replace(tmp, out)
     return out

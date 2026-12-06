@@ -38,16 +38,16 @@ from .. import fsutil
 
 log = logging.getLogger(__name__)
 
-__all__ = ["read_bhavcopy", "import_nse"]
+__all__ = ["read_bhavcopy", "read_etf_list", "import_nse"]
 
 # canonical name -> header in each layout (compared case-insensitively, spaces stripped)
 _LAYOUTS = {
     "classic": {"ticker": "symbol", "series": "series", "date": "timestamp", "open": "open", "high": "high",
                 "low": "low", "close": "close", "prev_close": "prevclose", "volume": "tottrdqty",
-                "turnover": "tottrdval"},
+                "turnover": "tottrdval", "isin": "isin"},
     "udiff": {"ticker": "tckrsymb", "series": "sctysrs", "date": "traddt", "open": "opnpric", "high": "hghpric",
               "low": "lwpric", "close": "clspric", "prev_close": "prvsclsgpric", "volume": "ttltradgvol",
-              "turnover": "ttltrfval"},
+              "turnover": "ttltrfval", "isin": "isin"},
     "full": {"ticker": "symbol", "series": "series", "date": "date1", "open": "open_price", "high": "high_price",
              "low": "low_price", "close": "close_price", "prev_close": "prev_close", "volume": "ttl_trd_qnty",
              "turnover": "turnover_lacs", "vwap": "avg_price", "delivery_pct": "deliv_per"},
@@ -77,8 +77,12 @@ def _frames(path: Path):
         yield path.name, pd.read_csv(path, dtype=str)
 
 
-def read_bhavcopy(path: str | Path, series: tuple[str, ...] = ("EQ", "BE")):
-    """Rows of one bhavcopy file (or ZIP) in canonical columns, restricted to ``series``."""
+def read_bhavcopy(path: str | Path, series: tuple[str, ...] = ("EQ", "BE"), drop_mf_isin: bool = True):
+    """Rows of one bhavcopy file (or ZIP) in canonical columns, restricted to ``series``.
+
+    When an ISIN column is present and ``drop_mf_isin`` is True, mutual-fund/ETF units
+    (ISINs starting with ``INF``) are excluded.
+    """
     import pandas as pd
 
     out = []
@@ -95,6 +99,8 @@ def read_bhavcopy(path: str | Path, series: tuple[str, ...] = ("EQ", "BE")):
             rows = rows[df["fininstrmtp"].astype(str).str.strip().str.upper().isin(["STK", "EQ", ""])]
         if "series" in rows.columns and series:
             rows = rows[rows["series"].str.upper().isin([s.upper() for s in series])]
+        if drop_mf_isin and "isin" in rows.columns:
+            rows = rows[~rows["isin"].str.upper().str.startswith("INF")].drop(columns=["isin"])
         for c in _NUMERIC:
             if c in rows.columns:
                 rows[c] = pd.to_numeric(rows[c].str.replace(",", "", regex=False), errors="coerce")
@@ -108,7 +114,7 @@ def read_bhavcopy(path: str | Path, series: tuple[str, ...] = ("EQ", "BE")):
     return pd.concat(out, ignore_index=True)
 
 
-_NOT_BHAVCOPY = re.compile(r"(?i)^(bc\d{6}\.csv|ind_.*list\.csv)$")  # corporate actions, index lists
+_NOT_BHAVCOPY = re.compile(r"(?i)^(bc\d{6}\.csv|ind_.*list\.csv|eq_etfseclist\.csv)$")  # CA, index & ETF lists
 
 
 def _expand(paths) -> list[Path]:
@@ -287,11 +293,29 @@ def read_sector_list(path: str | Path) -> dict[str, str]:
 
     from .loaders import _normalise_columns
 
-    df = _normalise_columns(pd.read_csv(path, dtype=str))
+    p = Path(path)
+    if p.stat().st_size > MAX_FILE_MB * 2**20:
+        raise BhavcopyError(f"{p.name}: larger than {MAX_FILE_MB} MB")
+    df = _normalise_columns(pd.read_csv(p, dtype=str))
     if not {"ticker", "sector"} <= set(df.columns):
-        raise BhavcopyError(f"{Path(path).name}: needs Symbol and Industry (or ticker and sector) columns")
+        raise BhavcopyError(f"{p.name}: needs Symbol and Industry (or ticker and sector) columns")
     df = df.dropna(subset=["ticker", "sector"])
     return dict(zip(df["ticker"].str.strip(), df["sector"].str.strip()))
+
+
+def read_etf_list(path: str | Path) -> set[str]:
+    """Set of ETF ticker symbols from NSE's official ETF list (``eq_etfseclist.csv``: Symbol, ...)."""
+    import pandas as pd
+
+    p = Path(path)
+    if p.stat().st_size > MAX_FILE_MB * 2**20:
+        raise BhavcopyError(f"{p.name}: larger than {MAX_FILE_MB} MB")
+    df = pd.read_csv(p, dtype=str)
+    df.columns = [str(c).strip().lower() for c in df.columns]
+    col = next((c for c in ("symbol", "ticker") if c in df.columns), None)
+    if col is None:
+        raise BhavcopyError(f"{p.name}: needs a Symbol column")
+    return {s for s in df[col].dropna().astype(str).str.strip().str.upper() if s}
 
 
 def _point_in_time_top(df, top: int, adv_window: int):
@@ -323,7 +347,8 @@ def _point_in_time_top(df, top: int, adv_window: int):
 
 def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), top: int = 0,
                min_days: int = 20, adv_window: int = 63, sectors: str | Path | None = None,
-               actions: str | Path | None = None, universe_top_n: int = 0) -> dict:
+               actions: str | Path | None = None, etfs: str | Path | None = None,
+               universe_top_n: int = 0) -> dict:
     """Convert bhavcopy files into one long CSV for ``--data``. Returns a summary.
 
     ``top``: keep every stock that was ever among the ``top`` most traded on any day,
@@ -334,6 +359,9 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
     ``universe.min_history`` for how much history a stock needs before it is traded.
     Stocks that stopped trading (delisted, suspended, merged) keep their full history up
     to their last session; delisting returns are not modelled.
+    ``etfs``: NSE's official ETF list (``eq_etfseclist.csv``); listed ETFs and any symbol
+    whose bhavcopy ISIN starts with ``INF`` (mutual-fund/ETF units) are excluded before
+    liquidity ranking so real companies stay in the universe and ETFs do not consume top-N slots.
     ``sectors``: an NSE index list with each stock's industry. Stocks that are not on
     it are kept (as "Other"): dropping them would keep only today's survivors, and
     backtests would look better than reality.
@@ -351,13 +379,14 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
                     "point-in-time universe would have selected (use --top >= %d or --top 0)",
                     top, universe_top_n, universe_top_n)
 
+    etf_syms = read_etf_list(etfs) if etfs else set()
     files = _expand(paths)
     if not files:
         raise BhavcopyError("no .csv or .zip files found")
     frames, bad = [], []
     for f in files:
         try:
-            frames.append(read_bhavcopy(f, series))
+            frames.append(read_bhavcopy(f, series, drop_mf_isin=False))
         except (BhavcopyError, ValueError, zipfile.BadZipFile, UnicodeDecodeError) as exc:
             bad.append(f"{f.name}: {exc}")
             log.warning("skipped %s: %s", f.name, exc)
@@ -369,6 +398,21 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
         df["_r"] = df["series"].str.upper().map(rank).fillna(len(rank))
         df = df.sort_values("_r").drop_duplicates(["date", "ticker"], keep="first").drop(columns=["_r", "series"])
     df = df.drop_duplicates(["date", "ticker"], keep="last")
+    # Exclude ETFs/mutual-fund units (from the official list and from INF* ISINs in classic/UDiFF files)
+    # across all sessions before ranking so ETFs never take top-N equity slots.
+    if "isin" in df.columns:
+        inf_mask = df["isin"].dropna().astype(str).str.strip().str.upper().str.startswith("INF")
+        etf_syms |= set(df.loc[inf_mask.reindex(df.index, fill_value=False), "ticker"].str.strip().str.upper())
+        df = df.drop(columns=["isin"])
+    n_etf = 0
+    if etf_syms:
+        is_etf = df["ticker"].str.strip().str.upper().isin(etf_syms)
+        n_etf = int(df.loc[is_etf, "ticker"].nunique())
+        if n_etf:
+            df = df[~is_etf]
+            log.info("excluded %d ETF/MF symbol(s)", n_etf)
+    if df.empty:
+        raise BhavcopyError("no equity rows left after excluding ETFs")
     # Point-in-time top runs before min_days so future sessions (which determine whether a late
     # listing eventually clears min_days) cannot change earlier days' daily ranks.
     if top and "volume" in df.columns:
@@ -400,4 +444,5 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
     fsutil.replace(tmp, out)
     return {"files": len(files), "skipped": bad, "rows": len(df), "stocks": int(df["ticker"].nunique()),
             "days": int(df["date"].nunique()), "first": str(df["date"].min().date()),
-            "last": str(df["date"].max().date()), "adjustments": n_adj, "with_sector": n_sector, "out": str(out)}
+            "last": str(df["date"].max().date()), "adjustments": n_adj, "with_sector": n_sector,
+            "etfs_dropped": n_etf, "out": str(out)}
