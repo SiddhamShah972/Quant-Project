@@ -133,3 +133,43 @@ def test_fetch_etf_list(tmp_path):
         fetch_etf_list(tmp_path / "bad", opener=html)
     with pytest.raises(FetchError):
         fetch_etf_list(tmp_path / "missing", opener=FakeArchive({}))
+
+
+def _udiff_zip(day):
+    text = ("TradDt,BizDt,Sgmt,Src,FinInstrmTp,FinInstrmId,ISIN,TckrSymb,SctySrs,OpnPric,HghPric,LwPric,ClsPric,"
+            "LastPric,PrvsClsgPric,TtlTradgVol,TtlTrfVal\n"
+            f"{day:%Y-%m-%d},{day:%Y-%m-%d},CM,NSE,STK,1,INE000,AAA,EQ,10,11,9,10.5,10.5,10,100,1000\n")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("x.csv", text)
+    return buf.getvalue()
+
+
+def test_fetch_monthly_isins(tmp_path, monkeypatch):
+    from alphaswarm.data.nse_fetch import fetch_monthly_isins
+
+    monkeypatch.setattr(nse_fetch.time, "sleep", lambda s: None)
+    bhav = tmp_path / "bhavcopy"
+    bhav.mkdir()
+    # Pretend full bhavcopies were already downloaded for trading days in June and August 2024
+    # (spanning the 8 Jul 2024 classic -> UDiFF switch).
+    for d in (dt.date(2024, 6, 3), dt.date(2024, 6, 4), dt.date(2024, 8, 1)):
+        (bhav / f"sec_bhavdata_full_{d:%d%m%Y}.csv").write_bytes(_full(d))
+
+    # June 3 classic file is missing (404), so it falls back to June 4; July has no files; August uses UDiFF.
+    arc = FakeArchive({
+        "cm04JUN2024bhav.csv.zip": _classic_zip(dt.date(2024, 6, 4)),
+        "BhavCopy_NSE_CM_0_0_0_20240708_F_0000.csv.zip": _udiff_zip(dt.date(2024, 7, 8)),
+        "BhavCopy_NSE_CM_0_0_0_20240801_F_0000.csv.zip": _udiff_zip(dt.date(2024, 8, 1)),
+    })
+    r = fetch_monthly_isins(dt.date(2024, 6, 1), dt.date(2024, 8, 5), bhav, opener=arc)
+    assert r["downloaded"] == 3 and r["already_had"] == 0 and not r["missing_months"]
+    isin_dir = bhav / "isin"
+    assert sorted(p.name for p in isin_dir.iterdir()) == [
+        "BhavCopy_NSE_CM_0_0_0_20240708_F_0000.csv.zip",
+        "BhavCopy_NSE_CM_0_0_0_20240801_F_0000.csv.zip",
+        "cm04JUN2024bhav.csv.zip",
+    ]
+    n_req = len(arc.requests)
+    r2 = fetch_monthly_isins(dt.date(2024, 6, 1), dt.date(2024, 8, 5), bhav, opener=arc)
+    assert r2["downloaded"] == 0 and r2["already_had"] == 3 and len(arc.requests) == n_req, "cached months skipped"

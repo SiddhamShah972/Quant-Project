@@ -460,6 +460,9 @@ def test_fetch_nse_downloads_one_extra_warmup_year(tmp_path, monkeypatch):
         }
 
     monkeypatch.setattr(nse_fetch, "fetch_bhavcopies", fake_fetch)
+    monkeypatch.setattr(nse_fetch, "fetch_monthly_isins", lambda *a, **kw: {
+        "downloaded": 0, "already_had": 0, "missing_months": [], "requests": 0, "folder": str(tmp_path / "isin"),
+    })
     monkeypatch.setattr(nse_fetch, "fetch_etf_list", lambda folder, **kw: Path(folder) / "eq_etfseclist.csv")
     assert main(["fetch-nse", "--start", "2024-01-01", "--end", "2025-01-01", "--dir", str(tmp_path),
                  "--sectors", "", "--no-import"]) == 0
@@ -515,3 +518,45 @@ def test_etf_list_and_inf_isin_dropped_without_touching_gold_companies(tmp_path)
     bad.write_text("Name,Price\nX,10\n")
     with pytest.raises(BhavcopyError):
         import_nse([bhav], tmp_path / "nse.csv", etfs=bad)
+
+
+def test_monthly_isin_file_drops_renamed_etf_from_full_bhavcopies(tmp_path):
+    days = pd.bdate_range("2024-01-01", periods=30)
+    bhav = tmp_path / "bhav"
+    bhav.mkdir()
+    equities = ("GOLDIAM", "SKYGOLD", "SHANTIGOLD", "DECNGOLD")
+
+    # Price files are full-format ONLY (no ISIN column at all).
+    for i, day in enumerate(days):
+        rows = [(t, "EQ", 200.0, 200.0 + i * 0.1, 200.0, 100_000) for t in equities]
+        rows.append(("GOLDBEES", "EQ", 60.0, 60.0, 60.0, 5_000_000))    # on official ETF list
+        rows.append(("SETFNIF50", "EQ", 220.0, 220.0, 220.0, 5_000_000))  # renamed ETF, not on list
+        rows.append(("AXISILVER", "EQ", 80.0, 80.0, 80.0, 5_000_000))     # renamed ETF, not on list
+        (bhav / f"sec_bhavdata_full_{day:%d%m%Y}.csv").write_text(_full(day, rows))
+
+    # Monthly classic bhavcopy under bhav/isin/ carrying ISINs (dated earlier so we also prove
+    # bhav/isin/ is NOT read as a price file).
+    isin_dir = bhav / "isin"
+    isin_dir.mkdir()
+    snap_day = pd.Timestamp("2023-12-29")
+    snap_rows = [
+        ("GOLDIAM", "EQ", 190.0, 190.0, 190.0, 100_000, "INE025B01025"),
+        ("SKYGOLD", "EQ", 190.0, 190.0, 190.0, 100_000, "INE01IU01018"),
+        ("SHANTIGOLD", "EQ", 190.0, 190.0, 190.0, 100_000, "INE000A01011"),
+        ("DECNGOLD", "EQ", 190.0, 190.0, 190.0, 100_000, "INE945F01025"),
+        ("SETFNIF50", "EQ", 215.0, 215.0, 215.0, 5_000_000, "INF200KA1FS1"),
+        ("AXISILVER", "EQ", 78.0, 78.0, 78.0, 5_000_000, "INF846K017T5"),
+    ]
+    with zipfile.ZipFile(isin_dir / "cm29DEC2023bhav.csv.zip", "w") as z:
+        z.writestr("cm29DEC2023bhav.csv", _classic(snap_day, snap_rows))
+
+    etf_csv = tmp_path / "eq_etfseclist.csv"
+    etf_csv.write_text("Symbol,Underlying Asset,SecurityName\nGOLDBEES,Gold,NIPINDETFGOLDBEES\n")
+
+    r = import_nse([bhav], tmp_path / "nse.csv", top=4, min_days=20, etfs=etf_csv)
+    assert r["files"] == len(days) and r["days"] == len(days), "bhav/isin/ must not be read as price files"
+    assert r["etfs_dropped"] == 3
+    assert r["etfs_dropped_by_list"] == ["GOLDBEES"]
+    assert r["etfs_dropped_by_isin"] == ["AXISILVER", "SETFNIF50"]
+    panel = load_table(tmp_path / "nse.csv")
+    assert set(panel.assets) == set(equities), "real GOLD companies (INE ISIN) kept; renamed ETFs (INF ISIN) dropped"

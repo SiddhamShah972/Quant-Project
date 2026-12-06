@@ -39,7 +39,7 @@ from .. import fsutil
 
 log = logging.getLogger(__name__)
 
-__all__ = ["read_bhavcopy", "read_etf_list", "import_nse"]
+__all__ = ["read_bhavcopy", "read_etf_list", "read_isin_map", "import_nse"]
 
 # canonical name -> header in each layout (compared case-insensitively, spaces stripped)
 _LAYOUTS = {
@@ -122,8 +122,12 @@ def _expand(paths) -> list[Path]:
     files = []
     for p in map(Path, paths):
         if p.is_dir():
-            files += sorted(f for f in p.rglob("*") if f.suffix.lower() in (".csv", ".zip") and f.is_file()
-                            and not _NOT_BHAVCOPY.match(f.name))
+            files += sorted(
+                f for f in p.rglob("*")
+                if f.suffix.lower() in (".csv", ".zip") and f.is_file()
+                and not _NOT_BHAVCOPY.match(f.name)
+                and "isin" not in (part.lower() for part in f.relative_to(p).parts[:-1])
+            )
         elif p.exists():
             files.append(p)
         else:
@@ -346,6 +350,45 @@ def read_etf_list(path: str | Path) -> set[str]:
     return {s for s in df[col].dropna().astype(str).str.strip().str.upper() if s}
 
 
+def read_isin_map(paths, series: tuple[str, ...] = ("EQ", "BE")) -> dict[str, set[str]]:
+    """Symbol (uppercase) -> set of ISINs seen across classic/UDiFF bhavcopy files or folders."""
+    if isinstance(paths, (str, Path)):
+        paths = [paths]
+    files: list[Path] = []
+    for p in map(Path, paths):
+        if p.is_dir():
+            files += sorted(f for f in p.rglob("*") if f.suffix.lower() in (".csv", ".zip") and f.is_file()
+                            and not _NOT_BHAVCOPY.match(f.name))
+        elif p.exists():
+            files.append(p)
+    allowed = {s.upper() for s in series} if series else None
+    mapping: dict[str, set[str]] = {}
+    for f in files:
+        try:
+            for _, df in _frames(f):
+                df.columns = [str(c).strip().lower() for c in df.columns]
+                if "isin" not in df.columns:
+                    continue
+                if "tckrsymb" in df.columns:
+                    sym_col, ser_col = "tckrsymb", "sctysrs"
+                    if "fininstrmtp" in df.columns:
+                        df = df[df["fininstrmtp"].astype(str).str.strip().str.upper().isin(["STK", "EQ", ""])]
+                elif "symbol" in df.columns:
+                    sym_col, ser_col = "symbol", "series"
+                else:
+                    continue
+                if allowed and ser_col in df.columns:
+                    df = df[df[ser_col].astype(str).str.strip().str.upper().isin(allowed)]
+                syms = df[sym_col].dropna().astype(str).str.strip().str.upper()
+                isins = df.loc[syms.index, "isin"].fillna("").astype(str).str.strip().str.upper()
+                for sym, code in zip(syms, isins):
+                    if sym and code:
+                        mapping.setdefault(sym, set()).add(code)
+        except (BhavcopyError, ValueError, zipfile.BadZipFile, UnicodeDecodeError) as exc:
+            log.warning("skipped ISIN file %s: %s", f.name, exc)
+    return mapping
+
+
 def _point_in_time_top(df, top: int, adv_window: int):
     """Tickers ever among the daily ``top`` most traded, measured point-in-time.
 
@@ -376,7 +419,7 @@ def _point_in_time_top(df, top: int, adv_window: int):
 def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), top: int = 0,
                min_days: int = 20, adv_window: int = 63, sectors: str | Path | None = None,
                actions: str | Path | None = None, etfs: str | Path | None = None,
-               universe_top_n: int = 0) -> dict:
+               isins: str | Path | None = None, universe_top_n: int = 0) -> dict:
     """Convert bhavcopy files into one long CSV for ``--data``. Returns a summary.
 
     ``top``: keep every stock that was ever among the ``top`` most traded on any day,
@@ -388,7 +431,8 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
     Stocks that stopped trading (delisted, suspended, merged) keep their full history up
     to their last session; delisting returns are not modelled.
     ``etfs``: NSE's official ETF list (``eq_etfseclist.csv``); listed ETFs and any symbol
-    whose bhavcopy ISIN starts with ``INF`` (mutual-fund/ETF units) are excluded before
+    that ever carried an ``INF`` ISIN (mutual-fund/ETF units, read from classic/UDiFF price
+    files and monthly snapshots in ``isins`` or ``<folder>/isin/``) are excluded before
     liquidity ranking so real companies stay in the universe and ETFs do not consume top-N slots.
     ``sectors``: an NSE index list with each stock's industry. Stocks that are not on
     it are kept (as "Other"): dropping them would keep only today's survivors, and
@@ -407,7 +451,16 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
                     "point-in-time universe would have selected (use --top >= %d or --top 0)",
                     top, universe_top_n, universe_top_n)
 
-    etf_syms = read_etf_list(etfs) if etfs else set()
+    list_etfs = read_etf_list(etfs) if etfs else set()
+    isin_paths: list[Path] = []
+    if isins is not None:
+        isin_paths.append(Path(isins))
+    else:
+        for p in map(Path, paths):
+            if p.is_dir() and (p / "isin").is_dir():
+                isin_paths.append(p / "isin")
+    isin_map = read_isin_map(isin_paths, series=series) if isin_paths else {}
+
     files = _expand(paths)
     if not files:
         raise BhavcopyError("no .csv or .zip files found")
@@ -426,19 +479,26 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
         df["_r"] = df["series"].str.upper().map(rank).fillna(len(rank))
         df = df.sort_values("_r").drop_duplicates(["date", "ticker"], keep="first").drop(columns=["_r", "series"])
     df = df.drop_duplicates(["date", "ticker"], keep="last")
-    # Exclude ETFs/mutual-fund units (from the official list and from INF* ISINs in classic/UDiFF files)
-    # across all sessions before ranking so ETFs never take top-N equity slots.
+    # Exclude ETFs/mutual-fund units (from the official list and from INF* ISINs in price files or
+    # monthly ISIN snapshots) across all sessions before ranking so ETFs never take top-N equity slots.
     if "isin" in df.columns:
-        inf_mask = df["isin"].dropna().astype(str).str.strip().str.upper().str.startswith("INF")
-        etf_syms |= set(df.loc[inf_mask.reindex(df.index, fill_value=False), "ticker"].str.strip().str.upper())
+        valid = df["isin"].notna()
+        for sym, code in zip(df.loc[valid, "ticker"].astype(str).str.strip().str.upper(),
+                             df.loc[valid, "isin"].astype(str).str.strip().str.upper()):
+            if sym and code:
+                isin_map.setdefault(sym, set()).add(code)
         df = df.drop(columns=["isin"])
-    n_etf = 0
-    if etf_syms:
-        is_etf = df["ticker"].str.strip().str.upper().isin(etf_syms)
-        n_etf = int(df.loc[is_etf, "ticker"].nunique())
-        if n_etf:
-            df = df[~is_etf]
-            log.info("excluded %d ETF/MF symbol(s)", n_etf)
+    isin_etfs = {sym for sym, codes in isin_map.items() if any(c.startswith("INF") for c in codes)}
+    upper_tickers = df["ticker"].str.strip().str.upper()
+    present = set(upper_tickers.unique())
+    by_list = sorted(present & list_etfs)
+    by_isin = sorted((present & isin_etfs) - list_etfs)
+    drop_etfs = set(by_list) | set(by_isin)
+    n_etf = len(drop_etfs)
+    if n_etf:
+        df = df[~upper_tickers.isin(drop_etfs)]
+        log.info("excluded %d ETF/MF symbol(s) (%d from list, %d extra by INF ISIN)",
+                 n_etf, len(by_list), len(by_isin))
     if df.empty:
         raise BhavcopyError("no equity rows left after excluding ETFs")
     # Point-in-time top runs before min_days so future sessions (which determine whether a late
@@ -473,4 +533,5 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
     return {"files": len(files), "skipped": bad, "rows": len(df), "stocks": int(df["ticker"].nunique()),
             "days": int(df["date"].nunique()), "first": str(df["date"].min().date()),
             "last": str(df["date"].max().date()), "adjustments": n_adj, "with_sector": n_sector,
-            "etfs_dropped": n_etf, "out": str(out)}
+            "etfs_dropped": n_etf, "etfs_dropped_by_list": by_list, "etfs_dropped_by_isin": by_isin,
+            "out": str(out)}

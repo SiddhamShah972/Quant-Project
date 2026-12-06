@@ -24,6 +24,7 @@ from __future__ import annotations
 import datetime as dt
 import io
 import logging
+import re
 import time
 import urllib.error
 import urllib.request
@@ -34,7 +35,8 @@ from .. import fsutil
 
 log = logging.getLogger(__name__)
 
-__all__ = ["fetch_bhavcopies", "fetch_sector_list", "fetch_etf_list", "fetch_corporate_actions", "sources_for"]
+__all__ = ["fetch_bhavcopies", "fetch_monthly_isins", "fetch_sector_list", "fetch_etf_list",
+           "fetch_corporate_actions", "sources_for", "isin_source_for"]
 
 HOST = "https://nsearchives.nseindia.com"
 # NSE's servers refuse requests that do not look like a browser
@@ -47,20 +49,51 @@ MAX_BYTES = 64 * 2**20
 MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
 
 
+def isin_source_for(day: dt.date) -> tuple[str, str]:
+    """(url, file name) of the classic or UDiFF bhavcopy (both carry an ISIN column) for ``day``."""
+    if day >= UDIFF_FROM:
+        name = f"BhavCopy_NSE_CM_0_0_0_{day:%Y%m%d}_F_0000.csv.zip"
+        return f"{HOST}/content/cm/{name}", name
+    mon = MONTHS[day.month - 1]
+    name = f"cm{day:%d}{mon}{day.year}bhav.csv.zip"
+    return f"{HOST}/content/historical/EQUITIES/{day.year}/{mon}/{name}", name
+
+
 def sources_for(day: dt.date) -> list[tuple[str, str]]:
     """(url, file name) to try for a date, best first."""
     out = []
     if day >= FULL_FROM:
         name = f"sec_bhavdata_full_{day:%d%m%Y}.csv"
         out.append((f"{HOST}/products/content/{name}", name))
-    if day >= UDIFF_FROM:
-        name = f"BhavCopy_NSE_CM_0_0_0_{day:%Y%m%d}_F_0000.csv.zip"
-        out.append((f"{HOST}/content/cm/{name}", name))
-    else:
-        mon = MONTHS[day.month - 1]
-        name = f"cm{day:%d}{mon}{day.year}bhav.csv.zip"
-        out.append((f"{HOST}/content/historical/EQUITIES/{day.year}/{mon}/{name}", name))
+    out.append(isin_source_for(day))
     return out
+
+
+_FULL_RE = re.compile(r"(?i)^sec_bhavdata_full_(\d{2})(\d{2})(\d{4})\.csv$")
+_UDIFF_RE = re.compile(r"(?i)^bhavcopy_nse_cm_0_0_0_(\d{4})(\d{2})(\d{2})_f_0000\.csv\.zip$")
+_CLASSIC_RE = re.compile(r"(?i)^cm(\d{2})([a-z]{3})(\d{4})bhav\.csv\.zip$")
+
+
+def _file_date(name: str) -> dt.date | None:
+    m = _FULL_RE.match(name)
+    if m:
+        try:
+            return dt.date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        except ValueError:
+            return None
+    m = _UDIFF_RE.match(name)
+    if m:
+        try:
+            return dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            return None
+    m = _CLASSIC_RE.match(name)
+    if m and m.group(2).upper() in MONTHS:
+        try:
+            return dt.date(int(m.group(3)), MONTHS.index(m.group(2).upper()) + 1, int(m.group(1)))
+        except ValueError:
+            return None
+    return None
 
 
 class FetchError(RuntimeError):
@@ -197,6 +230,93 @@ def fetch_bhavcopies(start: dt.date, end: dt.date, folder: str | Path, pause: fl
     return {"downloaded": len(got), "already_had": cached, "holidays": holidays, "requests": n_req,
             "wrong_date_files": stale, "corporate_action_files": n_ca, "unusable_files": bad_files,
             "days_without_a_usable_file": bad_days, "folder": str(folder)}
+
+
+def fetch_monthly_isins(start: dt.date, end: dt.date, bhavcopy_dir: str | Path,
+                        isin_dir: str | Path | None = None, pause: float = 0.6, timeout: float = 30.0,
+                        retries: int = 3, opener=None, progress=None) -> dict:
+    """Download one classic (pre-UDiFF) or UDiFF bhavcopy per month into ``bhavcopy/isin/`` for ISIN lookup.
+
+    The full bhavcopy used from late 2019 has no ISIN column, so renamed/delisted ETFs that are no longer
+    on today's ETF list cannot be spotted from it alone. Fetching one classic/UDiFF file for the first
+    trading day of each month (~12 polite requests/year, cached) gives a symbol -> ISIN map across the
+    whole history while keeping those files out of the price folder.
+    """
+    if end < start:
+        raise ValueError("end date is before start date")
+    bhavcopy_dir = Path(bhavcopy_dir)
+    isin_dir = Path(isin_dir) if isin_dir is not None else bhavcopy_dir / "isin"
+    isin_dir.mkdir(parents=True, exist_ok=True)
+
+    # Months already cached under isin_dir (never fetched twice)
+    have_months: set[tuple[int, int]] = set()
+    for p in isin_dir.iterdir():
+        if p.is_file() and (_UDIFF_RE.match(p.name) or _CLASSIC_RE.match(p.name)):
+            d = _file_date(p.name)
+            if d is not None:
+                have_months.add((d.year, d.month))
+
+    # Trading days already known from bhavcopy_dir so the first trading day of each month is tried directly
+    known_days: dict[tuple[int, int], list[dt.date]] = {}
+    if bhavcopy_dir.is_dir():
+        for p in bhavcopy_dir.iterdir():
+            if p.is_file():
+                d = _file_date(p.name)
+                if d is not None and start <= d <= end:
+                    known_days.setdefault((d.year, d.month), []).append(d)
+    for k in known_days:
+        known_days[k] = sorted(set(known_days[k]))
+
+    # Every calendar month overlapping [start, end]
+    months: list[tuple[int, int]] = []
+    y, m = start.year, start.month
+    while (y, m) <= (end.year, end.month):
+        months.append((y, m))
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+
+    got, cached, missing, n_req = [], 0, [], 0
+    for ym in months:
+        if ym in have_months:
+            cached += 1
+            continue
+        candidates = known_days.get(ym)
+        if not candidates:
+            # Standalone call with no bhavcopy_dir files for this month: walk weekdays in [start, end]
+            first = max(start, dt.date(ym[0], ym[1], 1))
+            nxt_y, nxt_m = (ym[0] + 1, 1) if ym[1] == 12 else (ym[0], ym[1] + 1)
+            last = min(end, dt.date(nxt_y, nxt_m, 1) - dt.timedelta(days=1))
+            candidates = []
+            d = first
+            while d <= last:
+                if d.weekday() < 5:
+                    candidates.append(d)
+                d += dt.timedelta(days=1)
+        found = False
+        for day in candidates:
+            url, name = isin_source_for(day)
+            if (isin_dir / name).exists():
+                cached += 1
+                found = True
+                break
+            if n_req:
+                time.sleep(pause)
+            n_req += 1
+            data = _get(url, timeout, retries, opener)
+            if data is None or not _looks_right(name, data) or not _is_for(day, name, data):
+                continue
+            tmp = isin_dir / f".{name}.tmp"
+            tmp.write_bytes(data)
+            fsutil.replace(tmp, isin_dir / name)
+            got.append(name)
+            found = True
+            break
+        if not found:
+            missing.append(f"{ym[0]:04d}-{ym[1]:02d}")
+            log.warning("no monthly ISIN bhavcopy found for %04d-%02d", ym[0], ym[1])
+        if progress:
+            progress(ym, found)
+    return {"downloaded": len(got), "already_had": cached, "missing_months": missing,
+            "requests": n_req, "folder": str(isin_dir)}
 
 
 def fetch_corporate_actions(day: dt.date, folder: str | Path, opener=None, timeout: float = 30.0,

@@ -466,7 +466,7 @@ def cmd_fetch_nse(args) -> int:
     import datetime as dt
 
     from .data.nse import import_nse
-    from .data.nse_fetch import fetch_bhavcopies, fetch_etf_list, fetch_sector_list
+    from .data.nse_fetch import fetch_bhavcopies, fetch_etf_list, fetch_monthly_isins, fetch_sector_list
 
     end = dt.date.fromisoformat(args.end) if args.end else dt.date.today()
     req_start = dt.date.fromisoformat(args.start) if args.start else end - dt.timedelta(days=round(365.25 * args.years))
@@ -490,6 +490,10 @@ def cmd_fetch_nse(args) -> int:
     if r["days_without_a_usable_file"]:
         print(f"WARNING: {len(r['days_without_a_usable_file'])} trading day(s) had no usable file in the archive "
               f"(retried next run): {', '.join(r['days_without_a_usable_file'][:5])}")
+    isin_dir = files / "isin"
+    ri = fetch_monthly_isins(start, end, files, isin_dir, pause=args.pause)
+    print(f"monthly ISIN snapshots ({isin_dir}): downloaded {ri['downloaded']}, already had {ri['already_had']}"
+          + (f", missing {len(ri['missing_months'])}" if ri["missing_months"] else ""))
     sectors = None
     if args.sectors:
         try:
@@ -511,9 +515,11 @@ def cmd_fetch_nse(args) -> int:
     if args.no_import:
         return 0
     s = import_nse([files], args.out, top=args.top, min_days=args.min_days, adv_window=args.adv_window,
-                   sectors=sectors, actions=actions, etfs=etfs, universe_top_n=_nse_universe_top_n(args.config))
+                   sectors=sectors, actions=actions, etfs=etfs, isins=isin_dir,
+                   universe_top_n=_nse_universe_top_n(args.config))
     print(f"built {s['out']}: {s['stocks']} stocks x {s['days']} days ({s['first']} to {s['last']}), "
-          f"{s['adjustments']} split/bonus adjustments, {s['etfs_dropped']} ETFs dropped"
+          f"{s['adjustments']} split/bonus adjustments, {s['etfs_dropped']} ETFs dropped "
+          f"({len(s['etfs_dropped_by_list'])} from list, {len(s['etfs_dropped_by_isin'])} extra by INF ISIN)"
           + (f", {s['with_sector']} stocks with a sector" if sectors else ""))
     print(f"next: alphaswarm run --data {s['out']} --config configs/nse.toml --state runs/nse")
     return 0
@@ -525,12 +531,13 @@ def cmd_import_nse(args) -> int:
     series = tuple(x.strip().upper() for x in args.series.split(",") if x.strip())
     r = import_nse(args.paths, args.out, series=series, top=args.top, min_days=args.min_days,
                    adv_window=args.adv_window, sectors=args.sectors, actions=args.actions, etfs=args.etfs,
-                   universe_top_n=_nse_universe_top_n(args.config))
+                   isins=args.isins, universe_top_n=_nse_universe_top_n(args.config))
     print(f"read {r['files']} file(s): {r['stocks']} stocks x {r['days']} days ({r['first']} to {r['last']}), "
           f"{r['rows']:,} rows")
     print(f"split/bonus adjustments applied: {r['adjustments']}")
-    if r["etfs_dropped"] or args.etfs:
-        print(f"ETFs dropped: {r['etfs_dropped']}")
+    if r["etfs_dropped"] or args.etfs or args.isins:
+        print(f"ETFs dropped: {r['etfs_dropped']} "
+              f"({len(r['etfs_dropped_by_list'])} from list, {len(r['etfs_dropped_by_isin'])} extra by INF ISIN)")
     if args.sectors:
         print(f"sectors: {r['with_sector']} of {r['stocks']} stocks matched (the rest are grouped as 'Other')")
     for msg in r["skipped"][:5]:
@@ -760,6 +767,8 @@ def build_parser() -> argparse.ArgumentParser:
                                      "adjustment (fetch-nse downloads them)")
     p.add_argument("--etfs", help="NSE ETF list CSV with a Symbol column (e.g. eq_etfseclist.csv) to exclude ETFs "
                                   "(fetch-nse downloads it)")
+    p.add_argument("--isins", help="folder of classic/UDiFF bhavcopies for symbol->ISIN lookup "
+                                   "(default: <folder>/isin if present; fetch-nse populates it monthly)")
     p.set_defaults(fn=cmd_import_nse)
 
     p = sub.add_parser("init-config", help="print a default TOML config")
