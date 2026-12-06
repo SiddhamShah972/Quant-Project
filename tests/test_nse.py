@@ -127,7 +127,7 @@ def test_top_and_min_days_and_errors(tmp_path):
 def test_cli_import_then_research(tmp_path, capsys):
     from alphaswarm.cli import main
 
-    # Realistic NSE history/liquidity so configs/nse.toml's [universe] (min_history=250, min_dollar_volume=5e7)
+    # Realistic NSE history/liquidity so configs/nse.toml's [universe] (min_history=120, min_dollar_volume=5e7)
     # leaves enough tradable names during the training split.
     days = pd.bdate_range("2022-01-03", periods=700)
     _write_days(tmp_path / "bhav", _prices(n=80, days=days), days=days, volumes=1_500_000)
@@ -258,7 +258,7 @@ def test_truncation_universe_mask_identical_with_future_split(tmp_path):
     nse_cfg = RunConfig.load("configs/nse.toml")
     assert nse_cfg.universe.top_n == 300
     assert nse_cfg.universe.adv_window == 63
-    assert nse_cfg.universe.min_history == 250
+    assert nse_cfg.universe.min_history == 120
     assert nse_cfg.universe.min_price == 0.0
     assert nse_cfg.universe.min_dollar_volume == 5e7
 
@@ -398,3 +398,47 @@ def test_warns_when_top_smaller_than_universe_top_n(tmp_path, caplog):
     with caplog.at_level("WARNING"):
         assert main(["import-nse", str(tmp_path / "bhav"), "--out", str(tmp_path / "cli.csv"), "--top", "2"]) == 0
     assert "smaller than universe.top_n=300" in caplog.text
+
+
+def test_stock_present_from_first_day_tradable_after_min_history(tmp_path):
+    from alphaswarm.config import RunConfig
+    from alphaswarm.data.panel import build_universe
+
+    ucfg = RunConfig.load("configs/nse.toml").universe
+    assert ucfg.min_history == 120
+    days = pd.bdate_range("2023-01-02", periods=180)
+    prices = _prices(n=5, days=days)
+    _write_days(tmp_path / "bhav", prices, bonus_day=None, days=days, volumes=1_500_000)
+    import_nse([tmp_path / "bhav"], tmp_path / "nse.csv", top=0, min_days=20)
+
+    panel = load_table(tmp_path / "nse.csv")
+    uni = build_universe(panel, ucfg)
+    # Stock present from day 0 has hist = 1..119 on indices 0..118 (not tradable) and >= 120 from index 119 onward.
+    assert not uni[: ucfg.min_history - 1].any(), "must not be tradable before min_history sessions"
+    assert uni[ucfg.min_history - 1 :].all(), "stock present from the first day must be tradable after min_history days"
+
+
+def test_fetch_nse_downloads_one_extra_warmup_year(tmp_path, monkeypatch):
+    import datetime as dt
+
+    from alphaswarm.cli import main
+    from alphaswarm.data import nse_fetch
+
+    seen: list[tuple[dt.date, dt.date]] = []
+
+    def fake_fetch(start, end, folder, **kw):
+        seen.append((start, end))
+        return {
+            "downloaded": 0, "already_had": 0, "holidays": [], "requests": 0, "wrong_date_files": 0,
+            "corporate_action_files": 0, "unusable_files": 0, "days_without_a_usable_file": [], "folder": str(folder),
+        }
+
+    monkeypatch.setattr(nse_fetch, "fetch_bhavcopies", fake_fetch)
+    assert main(["fetch-nse", "--start", "2024-01-01", "--end", "2025-01-01", "--dir", str(tmp_path),
+                 "--sectors", "", "--no-import"]) == 0
+    assert seen[-1] == (dt.date(2023, 1, 1), dt.date(2025, 1, 1))
+
+    assert main(["fetch-nse", "--years", "5", "--end", "2026-12-05", "--dir", str(tmp_path),
+                 "--sectors", "", "--no-import"]) == 0
+    expected_req = dt.date(2026, 12, 5) - dt.timedelta(days=round(365.25 * 5))
+    assert seen[-1] == (expected_req - dt.timedelta(days=365), dt.date(2026, 12, 5))

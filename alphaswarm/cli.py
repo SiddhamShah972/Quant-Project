@@ -469,11 +469,13 @@ def cmd_fetch_nse(args) -> int:
     from .data.nse_fetch import fetch_bhavcopies, fetch_sector_list
 
     end = dt.date.fromisoformat(args.end) if args.end else dt.date.today()
-    start = dt.date.fromisoformat(args.start) if args.start else end - dt.timedelta(days=round(365.25 * args.years))
+    req_start = dt.date.fromisoformat(args.start) if args.start else end - dt.timedelta(days=round(365.25 * args.years))
+    start = req_start - dt.timedelta(days=365)  # 1 extra warm-up year for min_history and trailing windows
     root = Path(args.dir)
     files = root / "bhavcopy"
-    print(f"downloading NSE bhavcopies and corporate actions {start} to {end} into {root} (official archive; "
-          f"days already downloaded are skipped; the first run takes ~1 minute per month of history)")
+    print(f"downloading NSE bhavcopies and corporate actions {start} to {end} into {root} "
+          f"(requested {req_start} to {end} + 1-year warm-up for min_history/trailing windows; "
+          f"official archive; days already downloaded are skipped; the first run takes ~1 minute per month)")
     state = {"n": 0}
 
     def progress(day, found):
@@ -701,8 +703,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_status)
 
     p = sub.add_parser("fetch-nse", help="download NSE India daily data from the exchange's archive and build --data")
-    p.add_argument("--years", type=float, default=5.0, help="years of history to download (default 5)")
-    p.add_argument("--start", help="first date YYYY-MM-DD (overrides --years)")
+    p.add_argument("--years", type=float, default=5.0,
+                   help="years of history to download (default 5; downloads 1 extra warm-up year before start so "
+                        "min_history and trailing windows are full from the requested start)")
+    p.add_argument("--start",
+                   help="first requested date YYYY-MM-DD (overrides --years; downloads 1 extra warm-up year before it)")
     p.add_argument("--end", help="last date YYYY-MM-DD (default today)")
     p.add_argument("--dir", default="data/nse", help="where the downloaded files are kept (default data/nse)")
     p.add_argument("--out", default="data/nse.csv", help="the table built for --data (default data/nse.csv)")

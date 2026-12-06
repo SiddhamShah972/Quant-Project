@@ -3,11 +3,11 @@
 
 [universe]
 # Point-in-time tradable set: each day uses only data up to that day.
-# Keep up to the 300 most liquid stocks by trailing 63-session (~1 quarter) average daily traded value,
-# requiring ~1 year of listing history (250 sessions) before a stock can be traded.
+# Keep up to the 300 most liquid stocks by trailing 63-session (~1 quarter) average daily traded value.
 top_n = 300
 adv_window = 63
-min_history = 250
+# Newly listed stocks behave differently for their first months; wait ~6 months (120 sessions) before trading them.
+min_history = 120
 # Must be 0.0: the importer back-adjusts prices for splits and bonuses, so a stock that traded at Rs 40
 # before a later 1:5 split shows Rs 8 in the file. A price floor on adjusted prices would drop it from
 # the past universe because of a future split (look-ahead bias). Traded value (volume * close) is
