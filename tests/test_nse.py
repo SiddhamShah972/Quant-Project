@@ -227,12 +227,18 @@ def test_corporate_action_files_with_either_date_format_and_broken_lines(tmp_pat
     (tmp_path / "Bc260721.csv").write_text(head + "EQ,TIDEWATER,Tide Water,26/07/2021, , ,26/07/2021, , ,BONUS 1:1\n"
                                                   "EQ,TIDEWATER,Tide Water,26/07/2021, , ,26/07/2021, , ,"
                                                   "FVSPLT FRM RS 5 TO RE 2\n")
+    # Earlier Bc file lists BONUS 1:1; latest Bc file for the same ex-date lists only a dividend -> bonus must stay
+    (tmp_path / "Bc010524.csv").write_text(head + "EQ,DIVBONUS,DivBonus Ltd,15/05/2024, , ,15/05/2024, , ,BONUS 1:1\n")
+    (tmp_path / "Bc140524.csv").write_text(head + "EQ,DIVBONUS,DivBonus Ltd,15/05/2024, , ,15/05/2024, , ,"
+                                                  "DIV - RS 5 PER SH\n")
     acts = read_corporate_actions(tmp_path)
-    a = acts[acts["ticker"] != "TIDEWATER"].set_index("ticker")
+    a = acts[~acts["ticker"].isin(["TIDEWATER", "DIVBONUS"])].set_index("ticker")
     assert a.loc["AAA", "ex_date"] == pd.Timestamp("2024-02-01") and a.loc["AAA", "factor"] == 0.5
     assert a.loc["BEML", "ex_date"] == pd.Timestamp("2025-11-03") and a.loc["BEML", "factor"] == 0.5
     tw = acts[acts["ticker"] == "TIDEWATER"]
-    assert tw["factor"].prod() == pytest.approx(0.2), "latest Bc rows used; combined wording not double-counted"
+    assert len(tw) == 2 and tw["factor"].prod() == pytest.approx(0.2), "all rows of latest share-count Bc file kept"
+    db = acts[acts["ticker"] == "DIVBONUS"]
+    assert len(db) == 1 and db["factor"].iloc[0] == pytest.approx(0.5), "later dividend-only Bc file keeps earlier bonus"
 
 
 def test_unrecorded_action_ratio_survives_a_distorted_opening():

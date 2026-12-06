@@ -217,8 +217,10 @@ def read_corporate_actions(folder: str | Path):
     out = pd.DataFrame(rows, columns=["ticker", "ex_date", "factor", "purpose", "_fdate"])
     if not out.empty:
         # NSE occasionally rewords or splits a combined announcement in a later Bc file before the
-        # ex-date (e.g. TIDEWATER 26-Jul-2021: BON1:1/FVSPLTFRMRS5TORS2 -> separate BONUS + FVSPLT rows);
-        # keep only the latest Bc file's rows for each (ticker, ex_date) so nothing is double-counted.
+        # ex-date (e.g. TIDEWATER 26-Jul-2021: BON1:1/FVSPLTFRMRS5TORS2 -> separate BONUS + FVSPLT rows).
+        # Because non-share-count actions (e.g. dividends) were already skipped above, grouping here
+        # keeps all rows for each (ticker, ex_date) from the latest file that carries a share-count
+        # action (bonus, split, consolidation or demerger), so a later dividend-only file cannot erase it.
         latest = out.groupby(["ticker", "ex_date"])["_fdate"].transform("max")
         out = out[out["_fdate"] == latest]
     # the same action is listed on several days and for several series: count it once
