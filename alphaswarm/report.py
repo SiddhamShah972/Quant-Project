@@ -283,7 +283,8 @@ def write_report(swarm, holdout: dict | None, out_dir: str | Path | None = None)
     w("")
     w("- Backtests assume execution at the close after the signal with a flat cost per unit traded; "
       "large books need an impact model and capacity analysis.")
-    w("- Delisting returns are not modelled (missing returns contribute zero).")
+    w("- Delisting returns are not modelled: stocks that stop trading (delisted, suspended or merged) keep their "
+      "history up to their last session, and missing returns after the last price contribute zero.")
     w("- Point-in-time correctness of extra data columns is the data provider's responsibility.")
     w("- Statistical acceptance controls false discoveries; it cannot guarantee future performance.")
     w("")

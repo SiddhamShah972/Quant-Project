@@ -449,18 +449,33 @@ def cmd_bench(args) -> int:
     return 0
 
 
+def _nse_universe_top_n(config_path: str | None = None) -> int:
+    """Read ``[universe].top_n`` from ``config_path`` (or ``configs/nse.toml`` if present) for pre-filter checks."""
+    if config_path:
+        return int(RunConfig.load(config_path).universe.top_n)
+    for candidate in (Path("configs/nse.toml"), Path(__file__).resolve().parent.parent / "configs" / "nse.toml"):
+        if candidate.is_file():
+            try:
+                return int(RunConfig.load(candidate).universe.top_n)
+            except (OSError, ValueError):
+                return 0
+    return 0
+
+
 def cmd_fetch_nse(args) -> int:
     import datetime as dt
 
     from .data.nse import import_nse
-    from .data.nse_fetch import fetch_bhavcopies, fetch_sector_list
+    from .data.nse_fetch import fetch_bhavcopies, fetch_etf_list, fetch_monthly_isins, fetch_sector_list
 
     end = dt.date.fromisoformat(args.end) if args.end else dt.date.today()
-    start = dt.date.fromisoformat(args.start) if args.start else end - dt.timedelta(days=round(365.25 * args.years))
+    req_start = dt.date.fromisoformat(args.start) if args.start else end - dt.timedelta(days=round(365.25 * args.years))
+    start = req_start - dt.timedelta(days=365)  # 1 extra warm-up year for min_history and trailing windows
     root = Path(args.dir)
     files = root / "bhavcopy"
-    print(f"downloading NSE bhavcopies and corporate actions {start} to {end} into {root} (official archive; "
-          f"days already downloaded are skipped; the first run takes ~1 minute per month of history)")
+    print(f"downloading NSE bhavcopies and corporate actions {start} to {end} into {root} "
+          f"(requested {req_start} to {end} + 1-year warm-up for min_history/trailing windows; "
+          f"official archive; days already downloaded are skipped; the first run takes ~1 minute per month)")
     state = {"n": 0}
 
     def progress(day, found):
@@ -475,6 +490,10 @@ def cmd_fetch_nse(args) -> int:
     if r["days_without_a_usable_file"]:
         print(f"WARNING: {len(r['days_without_a_usable_file'])} trading day(s) had no usable file in the archive "
               f"(retried next run): {', '.join(r['days_without_a_usable_file'][:5])}")
+    isin_dir = files / "isin"
+    ri = fetch_monthly_isins(start, end, files, isin_dir, pause=args.pause)
+    print(f"monthly ISIN snapshots ({isin_dir}): downloaded {ri['downloaded']}, already had {ri['already_had']}"
+          + (f", missing {len(ri['missing_months'])}" if ri["missing_months"] else ""))
     sectors = None
     if args.sectors:
         try:
@@ -482,12 +501,26 @@ def cmd_fetch_nse(args) -> int:
             print(f"sector list: {sectors}")
         except Exception as exc:  # sectors improve the research but are not essential
             print(f"sector list not downloaded ({exc}): continuing without sectors")
+    etfs = None
+    try:
+        etfs = fetch_etf_list(root)
+        print(f"ETF list: {etfs}")
+    except Exception as exc:
+        cached_etfs = root / "eq_etfseclist.csv"
+        if cached_etfs.exists():
+            etfs = cached_etfs
+            print(f"ETF list not refreshed ({exc}): using cached {etfs}")
+        else:
+            print(f"ETF list not downloaded ({exc}): continuing with INF* ISIN filtering only")
     if args.no_import:
         return 0
-    s = import_nse([files], args.out, top=args.top, min_days=args.min_days, sectors=sectors, actions=actions)
+    s = import_nse([files], args.out, top=args.top, min_days=args.min_days, adv_window=args.adv_window,
+                   sectors=sectors, actions=actions, etfs=etfs, isins=isin_dir,
+                   universe_top_n=_nse_universe_top_n(args.config))
     print(f"built {s['out']}: {s['stocks']} stocks x {s['days']} days ({s['first']} to {s['last']}), "
-          f"{s['adjustments']} split/bonus adjustments" + (f", {s['with_sector']} stocks with a sector"
-                                                           if sectors else ""))
+          f"{s['adjustments']} split/bonus adjustments, {s['etfs_dropped']} ETFs dropped "
+          f"({len(s['etfs_dropped_by_list'])} from list, {len(s['etfs_dropped_by_isin'])} extra by INF ISIN)"
+          + (f", {s['with_sector']} stocks with a sector" if sectors else ""))
     print(f"next: alphaswarm run --data {s['out']} --config configs/nse.toml --state runs/nse")
     return 0
 
@@ -496,11 +529,15 @@ def cmd_import_nse(args) -> int:
     from .data.nse import import_nse
 
     series = tuple(x.strip().upper() for x in args.series.split(",") if x.strip())
-    r = import_nse(args.paths, args.out, series=series, top=args.top, min_days=args.min_days, sectors=args.sectors,
-                   actions=args.actions)
+    r = import_nse(args.paths, args.out, series=series, top=args.top, min_days=args.min_days,
+                   adv_window=args.adv_window, sectors=args.sectors, actions=args.actions, etfs=args.etfs,
+                   isins=args.isins, universe_top_n=_nse_universe_top_n(args.config))
     print(f"read {r['files']} file(s): {r['stocks']} stocks x {r['days']} days ({r['first']} to {r['last']}), "
           f"{r['rows']:,} rows")
     print(f"split/bonus adjustments applied: {r['adjustments']}")
+    if r["etfs_dropped"] or args.etfs or args.isins:
+        print(f"ETFs dropped: {r['etfs_dropped']} "
+              f"({len(r['etfs_dropped_by_list'])} from list, {len(r['etfs_dropped_by_isin'])} extra by INF ISIN)")
     if args.sectors:
         print(f"sectors: {r['with_sector']} of {r['stocks']} stocks matched (the rest are grouped as 'Other')")
     for msg in r["skipped"][:5]:
@@ -686,13 +723,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_status)
 
     p = sub.add_parser("fetch-nse", help="download NSE India daily data from the exchange's archive and build --data")
-    p.add_argument("--years", type=float, default=5.0, help="years of history to download (default 5)")
-    p.add_argument("--start", help="first date YYYY-MM-DD (overrides --years)")
+    p.add_argument("--years", type=float, default=5.0,
+                   help="years of history to download (default 5; downloads 1 extra warm-up year before start so "
+                        "min_history and trailing windows are full from the requested start)")
+    p.add_argument("--start",
+                   help="first requested date YYYY-MM-DD (overrides --years; downloads 1 extra warm-up year before it)")
     p.add_argument("--end", help="last date YYYY-MM-DD (default today)")
     p.add_argument("--dir", default="data/nse", help="where the downloaded files are kept (default data/nse)")
     p.add_argument("--out", default="data/nse.csv", help="the table built for --data (default data/nse.csv)")
-    p.add_argument("--top", type=int, default=500, help="keep the N most traded stocks (default 500, 0 = all)")
-    p.add_argument("--min-days", type=int, default=250, help="drop stocks with fewer trading days (default 250)")
+    p.add_argument("--top", type=int, default=500,
+                   help="keep every stock ever among the N most traded, measured point-in-time on trailing "
+                        "volume * close (default 500, 0 = all)")
+    p.add_argument("--min-days", type=int, default=20,
+                   help="drop junk tickers with fewer trading days in total (default 20; use [universe].min_history "
+                        "for tradability)")
+    p.add_argument("--adv-window", type=int, default=63,
+                   help="trailing sessions for the point-in-time --top pre-filter (default 63)")
+    p.add_argument("--config", help="TOML/JSON config whose [universe].top_n is checked against --top "
+                                    "(default: configs/nse.toml if present)")
     p.add_argument("--sectors", default="nifty500", help="index whose list gives industries (default nifty500; "
                                                          "'' to skip)")
     p.add_argument("--pause", type=float, default=0.6, help="seconds between requests to the archive")
@@ -703,12 +751,24 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("paths", nargs="+", help="bhavcopy files or folders")
     p.add_argument("--out", default="data/nse.csv", help="output CSV (default: data/nse.csv)")
     p.add_argument("--series", default="EQ,BE", help="series to keep, comma-separated (default: EQ,BE: stocks move between them, e.g. into trade-for-trade BE for months)")
-    p.add_argument("--top", type=int, default=0, help="keep only the N most traded stocks (0 = all)")
-    p.add_argument("--min-days", type=int, default=60, help="drop stocks with fewer trading days")
+    p.add_argument("--top", type=int, default=0,
+                   help="keep every stock ever among the N most traded, measured point-in-time on trailing "
+                        "volume * close (0 = all)")
+    p.add_argument("--min-days", type=int, default=20,
+                   help="drop junk tickers with fewer trading days in total (default 20; use [universe].min_history "
+                        "for tradability)")
+    p.add_argument("--adv-window", type=int, default=63,
+                   help="trailing sessions for the point-in-time --top pre-filter (default 63)")
+    p.add_argument("--config", help="TOML/JSON config whose [universe].top_n is checked against --top "
+                                    "(default: configs/nse.toml if present)")
     p.add_argument("--sectors", help="NSE index list with industries (e.g. ind_nifty500list.csv): "
                                      "stocks are then compared within their sector")
     p.add_argument("--actions", help="folder of NSE corporate-action files (Bcddmmyy.csv) for split/bonus "
                                      "adjustment (fetch-nse downloads them)")
+    p.add_argument("--etfs", help="NSE ETF list CSV with a Symbol column (e.g. eq_etfseclist.csv) to exclude ETFs "
+                                  "(fetch-nse downloads it)")
+    p.add_argument("--isins", help="folder of classic/UDiFF bhavcopies for symbol->ISIN lookup "
+                                   "(default: <folder>/isin if present; fetch-nse populates it monthly)")
     p.set_defaults(fn=cmd_import_nse)
 
     p = sub.add_parser("init-config", help="print a default TOML config")
