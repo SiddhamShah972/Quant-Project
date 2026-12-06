@@ -168,6 +168,11 @@ def test_action_factors_from_nse_descriptions():
     assert action_factor("FACE VALUE SPLIT (SUB-DIVISION) - FROM RS 10/- PER SHARE TO RS 2/- PER SHARE") == 0.2
     assert action_factor("CONSOLIDATION FROM RS 1 TO RS 10") == pytest.approx(10.0)
     assert action_factor("BONUS 3:2") == pytest.approx(0.4)
+    # Combined actions separated by / or & (real example: TIDEWATER, ex-date 26-Jul-2021)
+    assert action_factor("BON1:1/FVSPLTFRMRS5TORS2") == pytest.approx(0.2)
+    assert action_factor("BONUS 1:1 & FV SPLT FRM RS 5 TO RE 2") == pytest.approx(0.2)
+    assert action_factor("BONUS 3:1/DIV-RS30 PERSH") == pytest.approx(0.25)
+    assert action_factor("BONUS2:1/FVSPLIT10TO2") == pytest.approx(1 / 15)
     for p in ("DIV - RS 4 PER SH", "INTEREST PAYMENT", "RIGHTS 1:5 @ PREMIUM RS 100", "AGM"):
         assert action_factor(p) is None
 
@@ -216,9 +221,18 @@ def test_corporate_action_files_with_either_date_format_and_broken_lines(tmp_pat
     (tmp_path / "Bc031125.csv").write_text(head + "EQ,BEML,BEML Ltd,2025-11-03, , ,2025-11-03, , ,"
                                                   "FVSPLT FRM RS 10 TO RS 5\n")
     (tmp_path / "Bc100122.csv").write_bytes(b"")  # NSE serves an empty file on some days
-    a = read_corporate_actions(tmp_path).set_index("ticker")
+    # Earlier Bc file has combined wording; later Bc file splits into separate rows for the same ex-date (TIDEWATER)
+    (tmp_path / "Bc010721.csv").write_text(head + "EQ,TIDEWATER,Tide Water,26/07/2021, , ,26/07/2021, , ,"
+                                                  "BON1:1/FVSPLTFRMRS5TORS2\n")
+    (tmp_path / "Bc260721.csv").write_text(head + "EQ,TIDEWATER,Tide Water,26/07/2021, , ,26/07/2021, , ,BONUS 1:1\n"
+                                                  "EQ,TIDEWATER,Tide Water,26/07/2021, , ,26/07/2021, , ,"
+                                                  "FVSPLT FRM RS 5 TO RE 2\n")
+    acts = read_corporate_actions(tmp_path)
+    a = acts[acts["ticker"] != "TIDEWATER"].set_index("ticker")
     assert a.loc["AAA", "ex_date"] == pd.Timestamp("2024-02-01") and a.loc["AAA", "factor"] == 0.5
     assert a.loc["BEML", "ex_date"] == pd.Timestamp("2025-11-03") and a.loc["BEML", "factor"] == 0.5
+    tw = acts[acts["ticker"] == "TIDEWATER"]
+    assert tw["factor"].prod() == pytest.approx(0.2), "latest Bc rows used; combined wording not double-counted"
 
 
 def test_unrecorded_action_ratio_survives_a_distorted_opening():

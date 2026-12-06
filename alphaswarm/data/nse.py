@@ -26,6 +26,7 @@ modelled (``forward_returns`` is NaN after the last price).
 
 from __future__ import annotations
 
+import datetime as dt
 import io
 import logging
 import re
@@ -130,32 +131,50 @@ def _expand(paths) -> list[Path]:
     return files
 
 
-_BONUS = re.compile(r"BONUS\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)")
-_FACE = re.compile(r"(SPLT|SPLIT|SUB[- ]?DIVISION|CONSOLIDATION|CONSOLDN|CONSOL)\D*?(?:RS|RE|INR)\.?\s*(\d+(?:\.\d+)?)"
-                   r"\D*?(?:TO|-)\D*?(?:RS|RE|INR)\.?\s*(\d+(?:\.\d+)?)")
+_BONUS = re.compile(r"\bBON(?:US)?\s*(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)")
+_FACE = re.compile(
+    r"(SPLT|SPLIT|SUB[- ]?DIVISION|CONSOLIDATION|CONSOLDN|CONSOL)\D*?"
+    r"(?:(?:RS|RE|INR)\.?\s*(\d+(?:\.\d+)?)\D*?(?:TO|-)\D*?(?:RS|RE|INR)\.?\s*(\d+(?:\.\d+)?)"
+    r"|(\d+(?:\.\d+)?)\s*TO\s*(\d+(?:\.\d+)?))"
+)
+_PURPOSE_SEP = re.compile(r"/(?!-)|&")  # split combined actions (not Indian rupee '10/-')
+_BC_DATE = re.compile(r"(?i)^bc(\d{2})(\d{2})(\d{2})\.csv$")
 
 
 def action_factor(purpose: str) -> float | None:
     """Price factor of one corporate action from NSE's description; None if it does not change the share count.
 
     ``BONUS 4:1`` (4 new for 1 held): prices before the ex-date x 1/5. ``FV SPLT FRM RS 2 TO RE 1``: x 1/2.
-    A consolidation from Rs 1 to Rs 10: x 10. Dividends and rights are not share-count changes here.
+    Combined descriptions separated by ``/`` or ``&`` (e.g. ``BON1:1/FVSPLTFRMRS5TORS2``: 0.5 x 0.4 = 0.2)
+    multiply the factors of all parts. Consolidations scale up (Rs 1 to Rs 10: x 10). Dividends and rights
+    are not share-count changes here.
     """
     p = " ".join(str(purpose).upper().split())
     f = 1.0
     hit = False
-    for m in _BONUS.finditer(p):
-        new, held = float(m.group(1)), float(m.group(2))
-        if new > 0 and held > 0:
-            f *= held / (new + held)
-            hit = True
-    m = _FACE.search(p)
-    if m:
-        old, new = float(m.group(2)), float(m.group(3))
-        if old > 0 and new > 0 and old != new:
-            f *= new / old
-            hit = True
+    for part in _PURPOSE_SEP.split(p):
+        for m in _BONUS.finditer(part):
+            new, held = float(m.group(1)), float(m.group(2))
+            if new > 0 and held > 0:
+                f *= held / (new + held)
+                hit = True
+        for m in _FACE.finditer(part):
+            old = float(m.group(2) or m.group(4))
+            new = float(m.group(3) or m.group(5))
+            if old > 0 and new > 0 and old != new:
+                f *= new / old
+                hit = True
     return f if hit else None
+
+
+def _bc_file_date(name: str) -> dt.date:
+    m = _BC_DATE.match(name)
+    if m:
+        try:
+            return dt.date(2000 + int(m.group(3)), int(m.group(2)), int(m.group(1)))
+        except ValueError:
+            pass
+    return dt.date.min
 
 
 def _ex_date(text):
@@ -176,6 +195,7 @@ def read_corporate_actions(folder: str | Path):
     for f in files:
         if f.stat().st_size == 0:  # NSE publishes an empty file on some days (10 Jan 2022): no actions
             continue
+        fdate = _bc_file_date(f.name)
         try:
             # NSE's files occasionally carry a broken line (a name split over two lines): skip that row only
             df = pd.read_csv(f, dtype=str, on_bad_lines="skip", engine="python")
@@ -193,10 +213,16 @@ def read_corporate_actions(folder: str | Path):
                 continue
             ex = _ex_date(ex)
             if pd.notna(ex) and isinstance(sym, str):
-                rows.append((sym.strip(), ex, fac, " ".join(str(purpose).split())))
-    out = pd.DataFrame(rows, columns=["ticker", "ex_date", "factor", "purpose"])
+                rows.append((sym.strip(), ex, fac, " ".join(str(purpose).split()), fdate))
+    out = pd.DataFrame(rows, columns=["ticker", "ex_date", "factor", "purpose", "_fdate"])
+    if not out.empty:
+        # NSE occasionally rewords or splits a combined announcement in a later Bc file before the
+        # ex-date (e.g. TIDEWATER 26-Jul-2021: BON1:1/FVSPLTFRMRS5TORS2 -> separate BONUS + FVSPLT rows);
+        # keep only the latest Bc file's rows for each (ticker, ex_date) so nothing is double-counted.
+        latest = out.groupby(["ticker", "ex_date"])["_fdate"].transform("max")
+        out = out[out["_fdate"] == latest]
     # the same action is listed on several days and for several series: count it once
-    return out.drop_duplicates(["ticker", "ex_date", "purpose"]).reset_index(drop=True)
+    return out.drop(columns=["_fdate"]).drop_duplicates(["ticker", "ex_date", "purpose"]).reset_index(drop=True)
 
 
 # price factors Indian companies actually use: face-value splits (Rs 10 -> 5, 2, 1; Rs 5 -> 2, 1; Rs 2 -> 1)
