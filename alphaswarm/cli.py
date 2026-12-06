@@ -462,12 +462,37 @@ def _nse_universe_top_n(config_path: str | None = None) -> int:
     return 0
 
 
+_VALID_EXTRAS = ("delivery", "fo", "participants", "ban")
+
+
+def _parse_extras(text: str | None) -> set[str]:
+    if not text or not text.strip():
+        return set()
+    parts = [x.strip().lower() for x in text.split(",") if x.strip()]
+    if "all" in parts:
+        return set(_VALID_EXTRAS)
+    unknown = set(parts) - set(_VALID_EXTRAS)
+    if unknown:
+        raise ValueError(f"unknown --extras {sorted(unknown)}; valid: {', '.join(_VALID_EXTRAS)}, all")
+    return set(parts)
+
+
 def cmd_fetch_nse(args) -> int:
     import datetime as dt
 
     from .data.nse import import_nse
-    from .data.nse_fetch import fetch_bhavcopies, fetch_etf_list, fetch_monthly_isins, fetch_sector_list
+    from .data.nse_fetch import (
+        fetch_bhavcopies,
+        fetch_etf_list,
+        fetch_fo_ban,
+        fetch_fo_bhavcopies,
+        fetch_monthly_isins,
+        fetch_mto_delivery,
+        fetch_participant_oi,
+        fetch_sector_list,
+    )
 
+    extras = _parse_extras(args.extras)
     end = dt.date.fromisoformat(args.end) if args.end else dt.date.today()
     req_start = dt.date.fromisoformat(args.start) if args.start else end - dt.timedelta(days=round(365.25 * args.years))
     start = req_start - dt.timedelta(days=365)  # 1 extra warm-up year for min_history and trailing windows
@@ -494,6 +519,49 @@ def cmd_fetch_nse(args) -> int:
     ri = fetch_monthly_isins(start, end, files, isin_dir, pause=args.pause)
     print(f"monthly ISIN snapshots ({isin_dir}): downloaded {ri['downloaded']}, already had {ri['already_had']}"
           + (f", missing {len(ri['missing_months'])}" if ri["missing_months"] else ""))
+
+    mto_dir = fo_dir = part_dir = ban_dir = None
+    if "delivery" in extras:
+        mto_dir = root / "mto"
+        rm = fetch_mto_delivery(start, end, mto_dir, bhavcopy_dir=files, only_missing_delivery=True, pause=args.pause)
+        print(f"MTO delivery backfill ({mto_dir}): downloaded {rm['downloaded']}, already had {rm['already_had']}")
+    if "fo" in extras:
+        fo_dir = root / "fo"
+        fo_state = {"n": 0}
+
+        def fo_prog(day, found):
+            fo_state["n"] += 1
+            if fo_state["n"] % 100 == 0:
+                print(f"  ... F&O {day}", flush=True)
+
+        rf = fetch_fo_bhavcopies(start, end, fo_dir, bhavcopy_dir=files, pause=args.pause, progress=fo_prog)
+        print(f"F&O bhavcopies ({fo_dir}): downloaded {rf['downloaded']}, already had {rf['already_had']}, "
+              f"{len(rf['holidays'])} missing/holiday")
+    if "participants" in extras:
+        part_dir = root / "participants"
+        p_state = {"n": 0}
+
+        def p_prog(day, found):
+            p_state["n"] += 1
+            if p_state["n"] % 100 == 0:
+                print(f"  ... participant OI {day}", flush=True)
+
+        rp = fetch_participant_oi(start, end, part_dir, bhavcopy_dir=files, pause=args.pause, progress=p_prog)
+        print(f"participant OI ({part_dir}): downloaded {rp['downloaded']}, already had {rp['already_had']}, "
+              f"{len(rp['holidays'])} missing/holiday")
+    if "ban" in extras:
+        ban_dir = root / "fo_ban"
+        b_state = {"n": 0}
+
+        def b_prog(day, found):
+            b_state["n"] += 1
+            if b_state["n"] % 100 == 0:
+                print(f"  ... F&O ban {day}", flush=True)
+
+        rb = fetch_fo_ban(start, end, ban_dir, bhavcopy_dir=files, pause=args.pause, progress=b_prog)
+        print(f"F&O ban lists ({ban_dir}): downloaded {rb['downloaded']}, already had {rb['already_had']}, "
+              f"{len(rb['holidays'])} missing/holiday")
+
     sectors = None
     if args.sectors:
         try:
@@ -516,11 +584,13 @@ def cmd_fetch_nse(args) -> int:
         return 0
     s = import_nse([files], args.out, top=args.top, min_days=args.min_days, adv_window=args.adv_window,
                    sectors=sectors, actions=actions, etfs=etfs, isins=isin_dir,
-                   universe_top_n=_nse_universe_top_n(args.config))
+                   delivery_value="delivery" in extras, mto=mto_dir, fo=fo_dir, participants=part_dir,
+                   fo_ban=ban_dir, universe_top_n=_nse_universe_top_n(args.config))
     print(f"built {s['out']}: {s['stocks']} stocks x {s['days']} days ({s['first']} to {s['last']}), "
           f"{s['adjustments']} split/bonus adjustments, {s['etfs_dropped']} ETFs dropped "
           f"({len(s['etfs_dropped_by_list'])} from list, {len(s['etfs_dropped_by_isin'])} extra by INF ISIN)"
-          + (f", {s['with_sector']} stocks with a sector" if sectors else ""))
+          + (f", {s['with_sector']} stocks with a sector" if sectors else "")
+          + (f", extras: {', '.join(s['extras'])}" if s["extras"] else ""))
     print(f"next: alphaswarm run --data {s['out']} --config configs/nse.toml --state runs/nse")
     return 0
 
@@ -531,13 +601,17 @@ def cmd_import_nse(args) -> int:
     series = tuple(x.strip().upper() for x in args.series.split(",") if x.strip())
     r = import_nse(args.paths, args.out, series=series, top=args.top, min_days=args.min_days,
                    adv_window=args.adv_window, sectors=args.sectors, actions=args.actions, etfs=args.etfs,
-                   isins=args.isins, universe_top_n=_nse_universe_top_n(args.config))
+                   isins=args.isins, delivery_value=args.delivery_value, mto=args.mto, fo=args.fo,
+                   participants=args.participants, fo_ban=args.fo_ban,
+                   universe_top_n=_nse_universe_top_n(args.config))
     print(f"read {r['files']} file(s): {r['stocks']} stocks x {r['days']} days ({r['first']} to {r['last']}), "
           f"{r['rows']:,} rows")
     print(f"split/bonus adjustments applied: {r['adjustments']}")
     if r["etfs_dropped"] or args.etfs or args.isins:
         print(f"ETFs dropped: {r['etfs_dropped']} "
               f"({len(r['etfs_dropped_by_list'])} from list, {len(r['etfs_dropped_by_isin'])} extra by INF ISIN)")
+    if r["extras"]:
+        print(f"extra fields merged: {', '.join(r['extras'])}")
     if args.sectors:
         print(f"sectors: {r['with_sector']} of {r['stocks']} stocks matched (the rest are grouped as 'Other')")
     for msg in r["skipped"][:5]:
@@ -743,6 +817,9 @@ def build_parser() -> argparse.ArgumentParser:
                                     "(default: configs/nse.toml if present)")
     p.add_argument("--sectors", default="nifty500", help="index whose list gives industries (default nifty500; "
                                                          "'' to skip)")
+    p.add_argument("--extras", default="",
+                   help="comma-separated extra NSE datasets to fetch and merge: delivery,fo,participants,ban or all "
+                        "(default: none, leaves output unchanged)")
     p.add_argument("--pause", type=float, default=0.6, help="seconds between requests to the archive")
     p.add_argument("--no-import", action="store_true", help="only download the files")
     p.set_defaults(fn=cmd_fetch_nse)
@@ -769,6 +846,12 @@ def build_parser() -> argparse.ArgumentParser:
                                   "(fetch-nse downloads it)")
     p.add_argument("--isins", help="folder of classic/UDiFF bhavcopies for symbol->ISIN lookup "
                                    "(default: <folder>/isin if present; fetch-nse populates it monthly)")
+    p.add_argument("--delivery-value", action="store_true",
+                   help="add derived delivery_value = turnover * delivery_pct / 100")
+    p.add_argument("--mto", help="folder of MTO_DDMMYYYY.DAT files to backfill missing delivery_pct")
+    p.add_argument("--fo", help="folder of NSE F&O bhavcopies (classic/UDiFF) for fo_oi, fo_oi_chg, fo_pcr")
+    p.add_argument("--participants", help="folder of fao_participant_oi_*.csv files for mkt_* regime fields")
+    p.add_argument("--fo-ban", help="folder of fo_secban_*.csv files for in_fo_ban (0/1)")
     p.set_defaults(fn=cmd_import_nse)
 
     p = sub.add_parser("init-config", help="print a default TOML config")
