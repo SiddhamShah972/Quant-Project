@@ -17,6 +17,7 @@ import json
 from collections import deque
 
 from ..bus import Topics
+from ..expr.grammar import is_market_field
 from ..expr.ops import OPS
 from .base import Agent
 
@@ -117,7 +118,7 @@ class LLMResearchAgent(Agent):
     def build_prompt(self, n: int) -> tuple[str, str]:
         panel = self.ctx.panel
         ops = [v for k, v in _OP_DOCS.items() if k in OPS and (k != "grp_demean" or panel.groups is not None)]
-        fields = ", ".join(f"{f} ({u})" for f, u in sorted(panel.field_units.items()))
+        fields = ", ".join(f"{f} ({u})" for f, u in sorted(panel.field_units.items()) if not is_market_field(f))
         system = (
             "You are a quantitative equity researcher proposing daily cross-sectional alpha factors. "
             "Each factor is an expression in a small functional language; a higher value means buy, "

@@ -173,3 +173,125 @@ def test_fetch_monthly_isins(tmp_path, monkeypatch):
     n_req = len(arc.requests)
     r2 = fetch_monthly_isins(dt.date(2024, 6, 1), dt.date(2024, 8, 5), bhav, opener=arc)
     assert r2["downloaded"] == 0 and r2["already_had"] == 3 and len(arc.requests) == n_req, "cached months skipped"
+
+
+def _fo_classic_zip(day, ref=None):
+    ref = ref or day
+    text = (
+        "INSTRUMENT,SYMBOL,EXPIRY_DT,STRIKE_PR,OPTION_TYP,OPEN,HIGH,LOW,CLOSE,SETTLE_PR,"
+        "CONTRACTS,VAL_INLAKH,OPEN_INT,CHG_IN_OI,TIMESTAMP,\n"
+        f"FUTSTK,RELIANCE,28-Jan-2021,0,XX,1990,2000,1980,1995,1995,100,500,250000,5000,{ref:%d-%b-%Y}".upper() + ",\n"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr(f"fo{ref:%d%b%Y}bhav.csv", text)
+    return buf.getvalue()
+
+
+def _fo_udiff_zip(day, ref=None):
+    ref = ref or day
+    text = (
+        "TradDt,BizDt,Sgmt,Src,FinInstrmTp,FinInstrmId,ISIN,TckrSymb,SctySrs,XpryDt,FininstrmActlXpryDt,"
+        "StrkPric,OptnTp,FinInstrmNm,OpnPric,HghPric,LwPric,ClsPric,LastPric,PrvsClsgPric,UndrlygPric,"
+        "SttlmPric,OpnIntrst,ChngInOpnIntrst,TtlTradgVol,TtlTrfVal\n"
+        f"{ref:%Y-%m-%d},{ref:%Y-%m-%d},FO,NSE,STF,1,,RELIANCE,,2024-07-25,2024-07-25,0.00,,RELIANCE24JULFUT,"
+        "3000,3010,2990,3005,3005,2995,3000,3005,500000,10000,200,1000000\n"
+    )
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr(f"BhavCopy_NSE_FO_0_0_0_{ref:%Y%m%d}_F_0000.csv", text)
+    return buf.getvalue()
+
+
+def _part_oi_csv(date_label: str):
+    return (
+        f'""Participant wise Open Interest (no. of contracts) in Equity Derivatives as on {date_label}"",,,,,,,,,,,,,,\n'
+        "Client Type,Future Index Long,Future Index Short,Future Stock Long,Future Stock Short\t,"
+        "Option Index Call Long,Option Index Put Long,Option Index Call Short,Option Index Put Short,"
+        "Option Stock Call Long,Option Stock Put Long,Option Stock Call Short,Option Stock Put Short,"
+        "Total Long Contracts,Total Short Contracts\n"
+        "FII,100,50,200,100,10,20,30,40,5,5,5,5,320,200\n"
+    ).encode()
+
+
+def _ban_csv(day, syms=(), ref=None):
+    ref = ref or day
+    if not syms:
+        return f"Securities in Ban For Trade Date {ref:%d-%b-%Y}: NIL\n".upper().encode()
+    lines = [f"Securities in Ban For Trade Date {ref:%d-%b-%Y}:".upper()]
+    lines += [f"{i},{s}" for i, s in enumerate(syms, 1)]
+    return ("\n".join(lines) + "\n").encode()
+
+
+def _mto_dat(day, ref=None):
+    ref = ref or day
+    return (
+        "Security Wise Delivery Position - Compulsory Rolling Settlement\n"
+        f"10,MTO,{ref:%d%m%Y},1000,0000001\n"
+        f"Trade Date <{ref:%d-%b-%Y}>,Settlement Type <N>\n".upper()
+        + "Record Type,Sr No,Name of Security,Quantity Traded,Deliverable Quantity,% of Deliverable Quantity\n"
+        "20,1,RELIANCE,EQ,10000,6000,60.00\n"
+    ).encode()
+
+
+def test_fetch_fo_participant_ban_and_mto_with_validation(tmp_path, monkeypatch):
+    from alphaswarm.data.nse_fetch import (
+        fetch_fo_ban,
+        fetch_fo_bhavcopies,
+        fetch_mto_delivery,
+        fetch_participant_oi,
+        fo_source_for,
+    )
+
+    monkeypatch.setattr(nse_fetch.time, "sleep", lambda s: None)
+    assert fo_source_for(dt.date(2024, 7, 5))[1] == "fo05JUL2024bhav.csv.zip"
+    assert fo_source_for(dt.date(2024, 7, 8))[1] == "BhavCopy_NSE_FO_0_0_0_20240708_F_0000.csv.zip"
+
+    # 4 weekdays across the classic -> UDiFF switch: Fri Jul 5 (valid), Mon Jul 8 (valid),
+    # Tue Jul 9 (wrong date), Wed Jul 10 (HTML error page), Thu Jul 11 (404 holiday)
+    d5, d8, d9, d10, d11 = (dt.date(2024, 7, 5), dt.date(2024, 7, 8), dt.date(2024, 7, 9),
+                            dt.date(2024, 7, 10), dt.date(2024, 7, 11))
+    arc = FakeArchive({
+        "fo05JUL2024bhav.csv.zip": _fo_classic_zip(d5),
+        "BhavCopy_NSE_FO_0_0_0_20240708_F_0000.csv.zip": _fo_udiff_zip(d8),
+        "BhavCopy_NSE_FO_0_0_0_20240709_F_0000.csv.zip": _fo_udiff_zip(d9, ref=d8),  # wrong date!
+        "BhavCopy_NSE_FO_0_0_0_20240710_F_0000.csv.zip": b"<html>502 Bad Gateway</html>",
+        "fao_participant_oi_05072024.csv": _part_oi_csv("Jul 05,2024"),   # no space after comma (2021 style)
+        "fao_participant_oi_08072024.csv": _part_oi_csv("Jul 08, 2024"),  # space after comma (2026 style)
+        "fao_participant_oi_09072024.csv": _part_oi_csv("Jul 08, 2024"),  # wrong date!
+        "fao_participant_oi_10072024.csv": b"<html>error</html>",
+        "fo_secban_05072024.csv": _ban_csv(d5, syms=()),
+        "fo_secban_08072024.csv": _ban_csv(d8, syms=("AMBUJACEM",)),
+        "fo_secban_09072024.csv": _ban_csv(d9, ref=d8),  # wrong date!
+        "fo_secban_10072024.csv": b"<html>error</html>",
+        "MTO_05072024.DAT": _mto_dat(d5),
+        "MTO_08072024.DAT": _mto_dat(d8),
+        "MTO_09072024.DAT": _mto_dat(d9, ref=d8),
+        "MTO_10072024.DAT": b"<html>error</html>",
+    })
+
+    for fn, sub in (
+        (fetch_fo_bhavcopies, "fo"),
+        (fetch_participant_oi, "part"),
+        (fetch_fo_ban, "ban"),
+        (fetch_mto_delivery, "mto"),
+    ):
+        r = fn(d5, d11, tmp_path / sub, opener=arc)
+        assert r["downloaded"] == 2, f"{sub}: {r}"
+        assert r["wrong_date_files"] == 1
+        assert r["unusable_files"] == 1
+        assert r["days_without_a_usable_file"] == [d10.isoformat()]
+        assert d9.isoformat() in r["holidays"] and d11.isoformat() in r["holidays"]
+        # Rerun skips cached days and known holidays; only bad day d10 is retried
+        before = len(arc.requests)
+        r2 = fn(d5, d11, tmp_path / sub, opener=arc)
+        assert r2["already_had"] == 2 and len(arc.requests) - before == 1
+
+    # MTO only_missing_delivery skips days that already have a full bhavcopy
+    bhav = tmp_path / "bhav"
+    bhav.mkdir()
+    (bhav / f"sec_bhavdata_full_{d8:%d%m%Y}.csv").write_bytes(_full(d8))
+    (bhav / f"cm{d5:%d}JUL2024bhav.csv.zip").write_bytes(_classic_zip(d5))
+    rm = fetch_mto_delivery(d5, d8, tmp_path / "mto_missing", bhavcopy_dir=bhav, opener=arc)
+    assert rm["downloaded"] == 1 and (tmp_path / "mto_missing" / "MTO_05072024.DAT").exists()
+    assert not (tmp_path / "mto_missing" / "MTO_08072024.DAT").exists()

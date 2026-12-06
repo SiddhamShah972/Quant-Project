@@ -146,8 +146,15 @@ def from_long_frame(df, sector_map: dict | None = None, max_abs_return: float = 
     value_cols = [c for c in df.columns if c not in ("date", "ticker")]
     numeric = []
     for c in value_cols:
-        col = pd.to_numeric(df[c], errors="coerce")
-        if col.notna().mean() > 0.5:
+        s = df[c]
+        non_null = s.notna() if pd.api.types.is_numeric_dtype(s) else (s.notna() & (s.astype(str).str.strip() != ""))
+        if not non_null.any():
+            log.info("ignoring empty column %r", c)
+            continue
+        col = pd.to_numeric(s, errors="coerce")
+        # Check numeric parseability over non-empty cells so sparse numeric columns
+        # (e.g. F&O fields that are NaN for non-F&O stocks) load as fields while text columns are ignored.
+        if col.notna().sum() / non_null.sum() > 0.5:
             name = _field_name(c)
             if name in numeric or (name != c and name in df.columns):
                 log.warning("ignoring column %r: its field name %r is taken", c, name)

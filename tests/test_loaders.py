@@ -69,3 +69,20 @@ def test_missing_columns_and_bad_shapes_raise():
                     fields={"close": np.ones((2, 1))})
     with pytest.raises(FileNotFoundError):
         load_table("does/not/exist.csv")
+
+
+def test_sparse_numeric_columns_load_while_text_and_empty_columns_are_ignored():
+    df = _long(n_days=20, tickers=("AAA", "BBB", "CCC", "DDD", "EEE"))
+    # Only 1 of 5 stocks (20% of rows) has F&O data; the rest are NaN (like NSE F&O stocks in a broad universe).
+    df["fo_oi"] = np.where(df["Symbol"] == "AAA", 5e8, np.nan)
+    df["delivery_value"] = 1e7
+    df["notes"] = np.where(df["Symbol"] == "AAA", "liquid", "")
+    df["all_empty"] = np.nan
+    p = from_long_frame(df)
+    assert "fo_oi" in p.fields and p.field_units["fo_oi"] == "value"
+    assert "delivery_value" in p.fields and p.field_units["delivery_value"] == "value"
+    assert "notes" not in p.fields and "all_empty" not in p.fields
+    j_aaa = list(p.assets).index("AAA")
+    j_bbb = list(p.assets).index("BBB")
+    assert np.all(p.fields["fo_oi"][:, j_aaa] == 5e8)
+    assert np.isnan(p.fields["fo_oi"][:, j_bbb]).all(), "missing F&O stays NaN, never 0"

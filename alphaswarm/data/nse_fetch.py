@@ -35,8 +35,20 @@ from .. import fsutil
 
 log = logging.getLogger(__name__)
 
-__all__ = ["fetch_bhavcopies", "fetch_monthly_isins", "fetch_sector_list", "fetch_etf_list",
-           "fetch_corporate_actions", "sources_for", "isin_source_for"]
+__all__ = [
+    "fetch_bhavcopies",
+    "fetch_monthly_isins",
+    "fetch_fo_bhavcopies",
+    "fetch_participant_oi",
+    "fetch_fo_ban",
+    "fetch_mto_delivery",
+    "fetch_sector_list",
+    "fetch_etf_list",
+    "fetch_corporate_actions",
+    "sources_for",
+    "isin_source_for",
+    "fo_source_for",
+]
 
 HOST = "https://nsearchives.nseindia.com"
 # NSE's servers refuse requests that do not look like a browser
@@ -57,6 +69,16 @@ def isin_source_for(day: dt.date) -> tuple[str, str]:
     mon = MONTHS[day.month - 1]
     name = f"cm{day:%d}{mon}{day.year}bhav.csv.zip"
     return f"{HOST}/content/historical/EQUITIES/{day.year}/{mon}/{name}", name
+
+
+def fo_source_for(day: dt.date) -> tuple[str, str]:
+    """(url, file name) of NSE's F&O bhavcopy for ``day`` (classic before 8 Jul 2024, UDiFF from 8 Jul 2024)."""
+    if day >= UDIFF_FROM:
+        name = f"BhavCopy_NSE_FO_0_0_0_{day:%Y%m%d}_F_0000.csv.zip"
+        return f"{HOST}/content/fo/{name}", name
+    mon = MONTHS[day.month - 1]
+    name = f"fo{day:%d}{mon}{day.year}bhav.csv.zip"
+    return f"{HOST}/content/historical/DERIVATIVES/{day.year}/{mon}/{name}", name
 
 
 def sources_for(day: dt.date) -> list[tuple[str, str]]:
@@ -317,6 +339,215 @@ def fetch_monthly_isins(start: dt.date, end: dt.date, bhavcopy_dir: str | Path,
             progress(ym, found)
     return {"downloaded": len(got), "already_had": cached, "missing_months": missing,
             "requests": n_req, "folder": str(isin_dir)}
+
+
+def _known_trading_days(start: dt.date, end: dt.date, bhavcopy_dir: str | Path | None = None,
+                        only_without_full: bool = False) -> list[dt.date]:
+    """Trading dates in ``[start, end]`` from cached bhavcopies (falling back to weekdays if none exist)."""
+    if bhavcopy_dir is not None and Path(bhavcopy_dir).is_dir():
+        full_days: set[dt.date] = set()
+        all_days: set[dt.date] = set()
+        for p in Path(bhavcopy_dir).iterdir():
+            if not p.is_file():
+                continue
+            d = _file_date(p.name)
+            if d is None or not (start <= d <= end):
+                continue
+            all_days.add(d)
+            if _FULL_RE.match(p.name):
+                full_days.add(d)
+        if all_days:
+            return sorted(all_days - full_days if only_without_full else all_days)
+    out: list[dt.date] = []
+    d = start
+    while d <= end:
+        if d.weekday() < 5:
+            out.append(d)
+        d += dt.timedelta(days=1)
+    return out
+
+
+def _fetch_daily_series(
+    days: list[dt.date],
+    folder: str | Path,
+    source_fn,
+    looks_right_fn,
+    is_for_fn,
+    label: str,
+    pause: float = 0.6,
+    timeout: float = 30.0,
+    retries: int = 3,
+    opener=None,
+    progress=None,
+) -> dict:
+    """Polite, cached, validated single-request-at-a-time downloader for daily NSE archive files."""
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+    holidays_file = folder / "holidays.txt"
+    known_holidays = set(holidays_file.read_text().split()) if holidays_file.exists() else set()
+    got, cached, holidays, n_req, stale, bad_files, bad_days = [], 0, [], 0, 0, 0, []
+    today = dt.date.today()
+
+    for day in days:
+        if day.isoformat() in known_holidays:
+            continue
+        url, name = source_fn(day)
+        if (folder / name).exists():
+            cached += 1
+            continue
+        if n_req:
+            time.sleep(pause)
+        n_req += 1
+        data = _get(url, timeout, retries, opener)
+        found = unusable = False
+        if data is not None:
+            if not looks_right_fn(name, data):
+                log.warning("%s from the archive is not a valid %s file: skipped for %s", name, label, day)
+                bad_files += 1
+                unusable = True
+            elif not is_for_fn(day, name, data):
+                log.info("%s holds another day's %s data: skipped for %s", name, label, day)
+                stale += 1
+            else:
+                tmp = folder / f".{name}.tmp"
+                tmp.write_bytes(data)
+                fsutil.replace(tmp, folder / name)
+                got.append(name)
+                found = True
+        if not found and unusable:
+            bad_days.append(day.isoformat())
+        elif not found:
+            holidays.append(day.isoformat())
+            if day < today:
+                known_holidays.add(day.isoformat())
+        if progress:
+            progress(day, found)
+
+    tmp_h = folder / ".holidays.txt.tmp"
+    tmp_h.write_text("\n".join(sorted(known_holidays)) + ("\n" if known_holidays else ""))
+    fsutil.replace(tmp_h, holidays_file)
+    return {
+        "downloaded": len(got),
+        "already_had": cached,
+        "holidays": holidays,
+        "requests": n_req,
+        "wrong_date_files": stale,
+        "unusable_files": bad_files,
+        "days_without_a_usable_file": bad_days,
+        "folder": str(folder),
+    }
+
+
+def _fo_looks_right(name: str, data: bytes) -> bool:
+    h = _head(name, data)
+    return h is not None and ("INSTRUMENT" in h or "FININSTRMTP" in h) and ("OPEN_INT" in h or "OPNINTRST" in h)
+
+
+def _part_looks_right(name: str, data: bytes) -> bool:
+    h = _head(name, data)
+    return h is not None and "CLIENT TYPE" in h and "FUTURE INDEX LONG" in h
+
+
+def _part_is_for(day: dt.date, name: str, data: bytes) -> bool:
+    """Match title-line date across NSE spacing quirks ('Jan 04,2021' vs 'Dec 04, 2026')."""
+    h = re.sub(r"\s*,\s*", ", ", _head(name, data) or "")
+    h = " ".join(h.split())
+    mon = MONTHS[day.month - 1]
+    candidates = (
+        f"{mon} {day:%d}, {day:%Y}",
+        f"{mon} {day.day}, {day:%Y}",
+        day.strftime("%d-%b-%Y").upper(),
+        day.isoformat(),
+    )
+    return any(c in h for c in candidates)
+
+
+def _ban_looks_right(name: str, data: bytes) -> bool:
+    h = _head(name, data)
+    return h is not None and "SECURITIES IN BAN" in h
+
+
+def _ban_is_for(day: dt.date, name: str, data: bytes) -> bool:
+    h = _head(name, data) or ""
+    return day.strftime("%d-%b-%Y").upper() in h or day.isoformat() in h
+
+
+def _mto_looks_right(name: str, data: bytes) -> bool:
+    h = _head(name, data)
+    return h is not None and ("DELIVERABLE QUANTITY" in h or "10,MTO," in h)
+
+
+def _mto_is_for(day: dt.date, name: str, data: bytes) -> bool:
+    h = _head(name, data) or ""
+    return f"10,MTO,{day:%d%m%Y}" in h or day.strftime("%d-%b-%Y").upper() in h
+
+
+def fetch_fo_bhavcopies(start: dt.date, end: dt.date, folder: str | Path, bhavcopy_dir: str | Path | None = None,
+                        pause: float = 0.6, timeout: float = 30.0, retries: int = 3, opener=None,
+                        progress=None) -> dict:
+    """Download NSE's daily F&O bhavcopies (classic before 8 Jul 2024, UDiFF from 8 Jul 2024) into ``folder``."""
+    if end < start:
+        raise ValueError("end date is before start date")
+    days = _known_trading_days(start, end, bhavcopy_dir)
+    return _fetch_daily_series(days, folder, fo_source_for, _fo_looks_right, _is_for, "F&O bhavcopy",
+                               pause=pause, timeout=timeout, retries=retries, opener=opener, progress=progress)
+
+
+def fetch_participant_oi(start: dt.date, end: dt.date, folder: str | Path, bhavcopy_dir: str | Path | None = None,
+                         pause: float = 0.6, timeout: float = 30.0, retries: int = 3, opener=None,
+                         progress=None) -> dict:
+    """Download NSE's daily participant-wise open interest (``fao_participant_oi_DDMMYYYY.csv``) into ``folder``."""
+    if end < start:
+        raise ValueError("end date is before start date")
+    days = _known_trading_days(start, end, bhavcopy_dir)
+
+    def src(d: dt.date) -> tuple[str, str]:
+        name = f"fao_participant_oi_{d:%d%m%Y}.csv"
+        return f"{HOST}/content/nsccl/{name}", name
+
+    return _fetch_daily_series(days, folder, src, _part_looks_right, _part_is_for, "participant OI",
+                               pause=pause, timeout=timeout, retries=retries, opener=opener, progress=progress)
+
+
+def fetch_fo_ban(start: dt.date, end: dt.date, folder: str | Path, bhavcopy_dir: str | Path | None = None,
+                 pause: float = 0.6, timeout: float = 30.0, retries: int = 3, opener=None,
+                 progress=None) -> dict:
+    """Download NSE's daily F&O ban list (``fo_secban_DDMMYYYY.csv``) into ``folder``.
+
+    Timing: ``fo_secban_DDMMYYYY.csv`` lists securities banned for trade date ``DD-MON-YYYY`` and is
+    published on the evening of the previous trading session, so aligning it to its trade date is
+    conservative and look-ahead-free.
+    """
+    if end < start:
+        raise ValueError("end date is before start date")
+    days = _known_trading_days(start, end, bhavcopy_dir)
+
+    def src(d: dt.date) -> tuple[str, str]:
+        name = f"fo_secban_{d:%d%m%Y}.csv"
+        return f"{HOST}/archives/fo/sec_ban/{name}", name
+
+    return _fetch_daily_series(days, folder, src, _ban_looks_right, _ban_is_for, "F&O ban list",
+                               pause=pause, timeout=timeout, retries=retries, opener=opener, progress=progress)
+
+
+def fetch_mto_delivery(start: dt.date, end: dt.date, folder: str | Path, bhavcopy_dir: str | Path | None = None,
+                       only_missing_delivery: bool = True, pause: float = 0.6, timeout: float = 30.0,
+                       retries: int = 3, opener=None, progress=None) -> dict:
+    """Download security-wise delivery files (``MTO_DDMMYYYY.DAT``) to backfill missing ``delivery_pct``.
+
+    When ``bhavcopy_dir`` is given and ``only_missing_delivery`` is True, only sessions without a full
+    bhavcopy (e.g. pre-2019 classic files or fallback days) are fetched.
+    """
+    if end < start:
+        raise ValueError("end date is before start date")
+    days = _known_trading_days(start, end, bhavcopy_dir, only_without_full=only_missing_delivery)
+
+    def src(d: dt.date) -> tuple[str, str]:
+        name = f"MTO_{d:%d%m%Y}.DAT"
+        return f"{HOST}/archives/equities/mto/{name}", name
+
+    return _fetch_daily_series(days, folder, src, _mto_looks_right, _mto_is_for, "MTO delivery",
+                               pause=pause, timeout=timeout, retries=retries, opener=opener, progress=progress)
 
 
 def fetch_corporate_actions(day: dt.date, folder: str | Path, opener=None, timeout: float = 30.0,

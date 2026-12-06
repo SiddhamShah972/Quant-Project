@@ -97,3 +97,42 @@ def test_grammar_learning_and_state_roundtrip():
     g2 = Grammar(field_units=FIELDS)
     g2.load_state(g.state())
     assert g2.op_weights == g.op_weights and g2.window_weights == g.window_weights
+
+
+def test_value_units_and_mkt_fields_excluded_from_grammar_and_llm():
+    from types import SimpleNamespace
+
+    from alphaswarm.agents.llm_researcher import LLMResearchAgent
+    from alphaswarm.bus import MessageBus
+    from alphaswarm.config import LLMConfig
+
+    fields = {**FIELDS, "delivery_value": "value", "fo_oi": "value", "fo_oi_chg": "value",
+              "mkt_fii_idx_fut_net": "dimensionless"}
+    u = lambda e: infer_unit(parse(e, fields), fields)  # noqa: E731
+    assert u("div(fo_oi_chg, fo_oi)") == "dimensionless"
+    assert u("div(delivery_value, fo_oi)") == "dimensionless"
+    assert u("add(delivery_value, fo_oi)") == "value"
+    assert u("add(delivery_value, close)") is None
+    assert u("add(fo_oi, volume)") is None
+    assert u("add(fo_oi, returns)") is None
+
+    # mkt_ fields stay parseable (for explicit evaluation / Upgrade 4 ML) but are never sampled by Grammar.
+    assert parse("ts_corr(returns, mkt_fii_idx_fut_net, 20)", fields) is not None
+    g = Grammar(field_units=fields, limits=GrammarLimits(max_depth=4, max_size=12))
+    assert "mkt_fii_idx_fut_net" not in g.field_weights
+    rng = np.random.default_rng(42)
+    for _ in range(200):
+        t = g.random_tree(rng)
+        assert not any(f.startswith("mkt_") for f in t.fields_used())
+
+    # LLM researcher prompt must not list mkt_ fields as usable expression fields.
+    ctx = SimpleNamespace(
+        cfg=SimpleNamespace(llm=LLMConfig(enabled=True)),
+        panel=SimpleNamespace(field_units=fields, groups=None),
+        kb=SimpleNamespace(active_factors=lambda: []),
+        rng=np.random.default_rng(0),
+    )
+    agent = LLMResearchAgent(MessageBus(), ctx)
+    _, user_prompt = agent.build_prompt(3)
+    assert "fo_oi (value)" in user_prompt
+    assert "mkt_fii_idx_fut_net" not in user_prompt

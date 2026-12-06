@@ -39,7 +39,19 @@ from .. import fsutil
 
 log = logging.getLogger(__name__)
 
-__all__ = ["read_bhavcopy", "read_etf_list", "read_isin_map", "import_nse"]
+__all__ = [
+    "read_bhavcopy",
+    "read_etf_list",
+    "read_isin_map",
+    "read_mto_delivery",
+    "read_fo_bhavcopy",
+    "read_fo_folder",
+    "read_participant_oi",
+    "read_participant_oi_folder",
+    "read_fo_ban",
+    "read_fo_ban_folder",
+    "import_nse",
+]
 
 # canonical name -> header in each layout (compared case-insensitively, spaces stripped)
 _LAYOUTS = {
@@ -416,10 +428,302 @@ def _point_in_time_top(df, top: int, adv_window: int):
     return wide.columns[keep]
 
 
+_MKT_COLS = (
+    "mkt_fii_idx_fut_net",
+    "mkt_fii_stk_fut_net",
+    "mkt_fii_idx_opt_net",
+    "mkt_dii_stk_fut_net",
+    "mkt_client_idx_fut_net",
+    "mkt_pro_idx_fut_net",
+)
+_MTO_DATE_NUM = re.compile(r"10,MTO,(\d{2})(\d{2})(\d{4})")
+_MTO_DATE_TXT = re.compile(r"TRADE\s+DATE\s*<\s*(\d{1,2}-[A-Z]{3}-\d{4})\s*>", re.I)
+_PART_DATE_MDY = re.compile(r"\b([A-Z]{3})\s+(\d{1,2})\s*,\s*(\d{4})\b", re.I)
+_DATE_DMY_TXT = re.compile(r"\b(\d{1,2}-[A-Z]{3}-\d{4})\b", re.I)
+_DATE_ISO_TXT = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+
+
+def _safe_ratio(bull: float, bear: float) -> float:
+    tot = bull + bear
+    return (bull - bear) / tot if np.isfinite(tot) and tot > 0 else float("nan")
+
+
+def read_mto_delivery(path: str | Path, series: tuple[str, ...] = ("EQ", "BE")):
+    """Read security-wise delivery % from one ``MTO_DDMMYYYY.DAT`` file or a folder of them.
+
+    NSE's MTO file format has 7 comma-separated fields on data lines (``Record Type = 20``):
+    ``20, SrNo, Symbol, Series, TradedQty, DelivQty, DelivPct`` (header line 4 omits ``Series``).
+    Returns a DataFrame with columns ``date, ticker, delivery_pct``.
+    """
+    import pandas as pd
+
+    p = Path(path)
+    files = sorted(f for f in p.glob("*") if f.is_file() and f.suffix.lower() == ".dat" and not f.name.startswith(".")) \
+        if p.is_dir() else [p]
+    allowed = {s.upper() for s in series} if series else None
+    rank = {s.upper(): i for i, s in enumerate(series)}
+    all_rows = []
+    for f in files:
+        if f.stat().st_size > MAX_FILE_MB * 2**20:
+            raise BhavcopyError(f"{f.name}: larger than {MAX_FILE_MB} MB")
+        text = f.read_text(encoding="utf-8", errors="replace")
+        head = text[:2000]
+        if "DELIVERABLE QUANTITY" not in head.upper() and "10,MTO," not in head.upper():
+            if p.is_file():
+                raise BhavcopyError(f"{f.name}: not a recognised NSE MTO delivery file")
+            log.warning("skipped unreadable MTO file %s", f.name)
+            continue
+        day = None
+        m = _MTO_DATE_NUM.search(head)
+        if m:
+            day = pd.to_datetime(f"{m.group(3)}-{m.group(2)}-{m.group(1)}", format="%Y-%m-%d", errors="coerce")
+        if day is None or pd.isna(day):
+            m2 = _MTO_DATE_TXT.search(head)
+            if m2:
+                day = pd.to_datetime(m2.group(1), format="%d-%b-%Y", errors="coerce")
+        if day is None or pd.isna(day):
+            if p.is_file():
+                raise BhavcopyError(f"{f.name}: could not parse trade date")
+            log.warning("skipped MTO file %s: missing trade date", f.name)
+            continue
+        for line in text.splitlines():
+            if not line.startswith("20,"):
+                continue
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) < 7:
+                continue
+            sym, ser, pct_s = parts[2].upper(), parts[3].upper(), parts[6]
+            if not sym or (allowed and ser not in allowed):
+                continue
+            try:
+                pct = float(pct_s)
+            except ValueError:
+                continue
+            if 0.0 <= pct <= 100.0:
+                all_rows.append((day, sym, pct, rank.get(ser, len(rank))))
+    if not all_rows:
+        return pd.DataFrame(columns=["date", "ticker", "delivery_pct"])
+    out = pd.DataFrame(all_rows, columns=["date", "ticker", "delivery_pct", "_r"])
+    out = out.sort_values("_r").drop_duplicates(["date", "ticker"], keep="first").drop(columns=["_r"])
+    return out.reset_index(drop=True)
+
+
+def read_fo_bhavcopy(path: str | Path):
+    """Per-stock futures total open interest (in shares) and option put/call OI ratio from one F&O bhavcopy.
+
+    Supports both classic (``foDDMONYYYYbhav.csv.zip``: ``FUTSTK``/``OPTSTK``) and UDiFF
+    (``BhavCopy_NSE_FO_...csv.zip``: ``STF``/``STO``) layouts. Sums ``OPEN_INT`` across all active
+    expiries per ``(date, ticker)``; does not use NSE's ``CHG_IN_OI`` (which breaks on expiry rollovers).
+    """
+    import pandas as pd
+
+    fut_parts, opt_parts = [], []
+    found_any = False
+    for name, df in _frames(Path(path)):
+        df.columns = [str(c).strip().lower() for c in df.columns]
+        if {"instrument", "symbol", "open_int", "timestamp"} <= set(df.columns):
+            inst_col, sym_col, opt_col, oi_col, dt_col = "instrument", "symbol", "option_typ", "open_int", "timestamp"
+            fut_tag, opt_tag, dayfirst = "FUTSTK", "OPTSTK", True
+        elif {"fininstrmtp", "tckrsymb", "opnintrst", "traddt"} <= set(df.columns):
+            inst_col, sym_col, opt_col, oi_col, dt_col = "fininstrmtp", "tckrsymb", "optntp", "opnintrst", "traddt"
+            fut_tag, opt_tag, dayfirst = "STF", "STO", False
+        else:
+            raise BhavcopyError(f"{name}: not a recognised NSE F&O bhavcopy (columns: {list(df.columns)[:6]}...)")
+        found_any = True
+        inst = df[inst_col].astype(str).str.strip().str.upper()
+        sym = df[sym_col].astype(str).str.strip().str.upper()
+        oi = pd.to_numeric(df[oi_col].astype(str).str.replace(",", "", regex=False), errors="coerce")
+        dt_ser = pd.to_datetime(df[dt_col].astype(str).str.strip(), format="mixed", dayfirst=dayfirst, errors="coerce")
+        base = pd.DataFrame({"date": dt_ser, "ticker": sym, "oi": oi, "inst": inst})
+        if opt_col in df.columns:
+            base["opt"] = df[opt_col].astype(str).str.strip().str.upper()
+        else:
+            base["opt"] = ""
+        base = base.dropna(subset=["date", "oi"])
+        base = base[(base["ticker"] != "") & (base["oi"] >= 0)]
+
+        fut = base[base["inst"] == fut_tag]
+        if not fut.empty:
+            fut_parts.append(fut.groupby(["date", "ticker"], as_index=False)["oi"].sum()
+                             .rename(columns={"oi": "fo_fut_shares"}))
+        opt = base[(base["inst"] == opt_tag) & base["opt"].isin(["CE", "PE"])]
+        if not opt.empty:
+            piv = opt.groupby(["date", "ticker", "opt"])["oi"].sum().unstack(fill_value=0.0)
+            ce = piv["CE"] if "CE" in piv.columns else pd.Series(0.0, index=piv.index)
+            pe = piv["PE"] if "PE" in piv.columns else pd.Series(0.0, index=piv.index)
+            pcr = pd.Series(np.where(ce > 0, pe / ce, np.nan), index=piv.index, name="fo_pcr").reset_index()
+            opt_parts.append(pcr)
+    if not found_any:
+        raise BhavcopyError(f"{Path(path).name}: no CSV inside")
+    fut_df = pd.concat(fut_parts, ignore_index=True).groupby(["date", "ticker"], as_index=False)["fo_fut_shares"].sum() \
+        if fut_parts else pd.DataFrame(columns=["date", "ticker", "fo_fut_shares"])
+    opt_df = pd.concat(opt_parts, ignore_index=True).drop_duplicates(["date", "ticker"], keep="last") \
+        if opt_parts else pd.DataFrame(columns=["date", "ticker", "fo_pcr"])
+    if fut_df.empty and opt_df.empty:
+        return pd.DataFrame(columns=["date", "ticker", "fo_fut_shares", "fo_pcr"])
+    return pd.merge(fut_df, opt_df, on=["date", "ticker"], how="outer")
+
+
+def read_fo_folder(folder: str | Path):
+    """Load and concatenate all F&O bhavcopies in ``folder`` (or a single file)."""
+    import pandas as pd
+
+    p = Path(folder)
+    files = sorted(f for f in p.glob("*") if f.is_file() and f.suffix.lower() in (".csv", ".zip")
+                   and not f.name.startswith(".")) if p.is_dir() else [p]
+    frames = []
+    for f in files:
+        try:
+            frames.append(read_fo_bhavcopy(f))
+        except (BhavcopyError, ValueError, zipfile.BadZipFile, UnicodeDecodeError) as exc:
+            log.warning("skipped F&O file %s: %s", f.name, exc)
+    if not frames:
+        return pd.DataFrame(columns=["date", "ticker", "fo_fut_shares", "fo_pcr"])
+    out = pd.concat(frames, ignore_index=True)
+    return out.drop_duplicates(["date", "ticker"], keep="last").reset_index(drop=True)
+
+
+def read_participant_oi(path: str | Path):
+    """Parse one NSE participant-wise OI CSV into stationary market-wide ``mkt_*`` net ratios in [-1, 1]."""
+    import pandas as pd
+
+    p = Path(path)
+    if p.stat().st_size > MAX_FILE_MB * 2**20:
+        raise BhavcopyError(f"{p.name}: larger than {MAX_FILE_MB} MB")
+    text = p.read_text(encoding="utf-8", errors="replace")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) < 3 or "CLIENT TYPE" not in text[:2000].upper():
+        raise BhavcopyError(f"{p.name}: not a recognised NSE participant-wise OI file")
+    title = lines[0]
+    day = None
+    m = _PART_DATE_MDY.search(title)
+    if m:
+        day = pd.to_datetime(f"{m.group(1)} {int(m.group(2)):02d} {m.group(3)}", format="%b %d %Y", errors="coerce")
+    if day is None or pd.isna(day):
+        m2 = _DATE_DMY_TXT.search(title)
+        if m2:
+            day = pd.to_datetime(m2.group(1), format="%d-%b-%Y", errors="coerce")
+    if day is None or pd.isna(day):
+        m3 = _DATE_ISO_TXT.search(title)
+        if m3:
+            day = pd.to_datetime(m3.group(1), format="%Y-%m-%d", errors="coerce")
+    if day is None or pd.isna(day):
+        raise BhavcopyError(f"{p.name}: could not parse date from title {title!r}")
+
+    df = pd.read_csv(io.StringIO("\n".join(lines[1:])), dtype=str)
+    df.columns = [" ".join(str(c).strip().lower().split()) for c in df.columns]
+    need = {"client type", "future index long", "future index short", "future stock long", "future stock short",
+            "option index call long", "option index put long", "option index call short", "option index put short"}
+    if not need <= set(df.columns):
+        raise BhavcopyError(f"{p.name}: missing required participant-OI columns")
+    df["client type"] = df["client type"].astype(str).str.strip().str.lower()
+    by_type = {}
+    for _, row in df.iterrows():
+        ct = row["client type"]
+        if ct in ("client", "dii", "fii", "pro"):
+            vals = {}
+            for col in need - {"client type"}:
+                try:
+                    vals[col] = float(str(row[col]).replace(",", "").strip())
+                except ValueError:
+                    vals[col] = float("nan")
+            by_type[ct] = vals
+    if not by_type:
+        raise BhavcopyError(f"{p.name}: no participant rows found")
+
+    def get(ct: str, col: str) -> float:
+        return by_type.get(ct, {}).get(col, float("nan"))
+
+    fii_opt_bull = get("fii", "option index call long") + get("fii", "option index put short")
+    fii_opt_bear = get("fii", "option index call short") + get("fii", "option index put long")
+    rec = {
+        "date": day,
+        "mkt_fii_idx_fut_net": _safe_ratio(get("fii", "future index long"), get("fii", "future index short")),
+        "mkt_fii_stk_fut_net": _safe_ratio(get("fii", "future stock long"), get("fii", "future stock short")),
+        "mkt_fii_idx_opt_net": _safe_ratio(fii_opt_bull, fii_opt_bear),
+        "mkt_dii_stk_fut_net": _safe_ratio(get("dii", "future stock long"), get("dii", "future stock short")),
+        "mkt_client_idx_fut_net": _safe_ratio(get("client", "future index long"), get("client", "future index short")),
+        "mkt_pro_idx_fut_net": _safe_ratio(get("pro", "future index long"), get("pro", "future index short")),
+    }
+    return pd.DataFrame([rec])
+
+
+def read_participant_oi_folder(folder: str | Path):
+    """Load and concatenate all participant-wise OI files in ``folder`` (or a single file)."""
+    import pandas as pd
+
+    p = Path(folder)
+    files = sorted(f for f in p.glob("*") if f.is_file() and f.suffix.lower() == ".csv"
+                   and not f.name.startswith(".")) if p.is_dir() else [p]
+    frames = []
+    for f in files:
+        try:
+            frames.append(read_participant_oi(f))
+        except (BhavcopyError, ValueError, UnicodeDecodeError) as exc:
+            log.warning("skipped participant OI file %s: %s", f.name, exc)
+    if not frames:
+        return pd.DataFrame(columns=["date", *_MKT_COLS])
+    return pd.concat(frames, ignore_index=True).drop_duplicates(["date"], keep="last").reset_index(drop=True)
+
+
+def read_fo_ban(path: str | Path):
+    """Parse one NSE F&O ban list CSV (``fo_secban_DDMMYYYY.csv``) -> ``(date, set_of_banned_symbols)``.
+
+    Timing: ``fo_secban_DDMMYYYY.csv`` is published on the evening of the previous trading day for
+    trade date ``DD-MON-YYYY``, so aligning it to its trade date is conservative with zero look-ahead.
+    """
+    import pandas as pd
+
+    p = Path(path)
+    if p.stat().st_size > MAX_FILE_MB * 2**20:
+        raise BhavcopyError(f"{p.name}: larger than {MAX_FILE_MB} MB")
+    text = p.read_text(encoding="utf-8", errors="replace")
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines or "SECURITIES IN BAN" not in lines[0].upper():
+        raise BhavcopyError(f"{p.name}: not a recognised NSE F&O ban list")
+    head = lines[0]
+    day = None
+    m = _DATE_DMY_TXT.search(head)
+    if m:
+        day = pd.to_datetime(m.group(1), format="%d-%b-%Y", errors="coerce")
+    if day is None or pd.isna(day):
+        m2 = _DATE_ISO_TXT.search(head)
+        if m2:
+            day = pd.to_datetime(m2.group(1), format="%Y-%m-%d", errors="coerce")
+    if day is None or pd.isna(day):
+        raise BhavcopyError(f"{p.name}: could not parse trade date from {head!r}")
+    banned: set[str] = set()
+    if ": NIL" not in head.upper():
+        for ln in lines[1:]:
+            parts = [x.strip() for x in ln.split(",") if x.strip()]
+            sym = parts[-1].upper() if len(parts) >= 2 else (parts[0].upper() if parts else "")
+            if sym and sym != "NIL" and not sym.isdigit():
+                banned.add(sym)
+    return day, banned
+
+
+def read_fo_ban_folder(folder: str | Path) -> dict:
+    """Load all F&O ban files in ``folder`` (or a single file) -> ``{Timestamp: set[str]}``."""
+    p = Path(folder)
+    files = sorted(f for f in p.glob("*") if f.is_file() and f.suffix.lower() == ".csv"
+                   and not f.name.startswith(".")) if p.is_dir() else [p]
+    out = {}
+    for f in files:
+        try:
+            day, syms = read_fo_ban(f)
+            out[day] = syms
+        except (BhavcopyError, ValueError, UnicodeDecodeError) as exc:
+            log.warning("skipped F&O ban file %s: %s", f.name, exc)
+    return out
+
+
 def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), top: int = 0,
                min_days: int = 20, adv_window: int = 63, sectors: str | Path | None = None,
                actions: str | Path | None = None, etfs: str | Path | None = None,
-               isins: str | Path | None = None, universe_top_n: int = 0) -> dict:
+               isins: str | Path | None = None, delivery_value: bool = False,
+               mto: str | Path | None = None, fo: str | Path | None = None,
+               participants: str | Path | None = None, fo_ban: str | Path | None = None,
+               universe_top_n: int = 0) -> dict:
     """Convert bhavcopy files into one long CSV for ``--data``. Returns a summary.
 
     ``top``: keep every stock that was ever among the ``top`` most traded on any day,
@@ -434,6 +738,9 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
     that ever carried an ``INF`` ISIN (mutual-fund/ETF units, read from classic/UDiFF price
     files and monthly snapshots in ``isins`` or ``<folder>/isin/``) are excluded before
     liquidity ranking so real companies stay in the universe and ETFs do not consume top-N slots.
+    ``delivery_value`` / ``mto`` / ``fo`` / ``participants`` / ``fo_ban``: optional Upgrade 2
+    extras (all off by default so existing behaviour is unchanged), merged by ``(date, ticker)``
+    or ``date`` with no look-ahead.
     ``sectors``: an NSE index list with each stock's industry. Stocks that are not on
     it are kept (as "Other"): dropping them would keep only today's survivors, and
     backtests would look better than reality.
@@ -517,13 +824,81 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
         log.warning("no corporate-action files: prices are NOT adjusted for splits and bonuses "
                     "(fetch-nse downloads them; or pass --actions)")
     df, n_adj = adjust_for_corporate_actions(df, acts)
+
+    extras_added: list[str] = []
+    # Optional delivery backfill (MTO) + derived delivery_value (in rupees, split-invariant)
+    if mto is not None:
+        mto_df = read_mto_delivery(mto, series=series)
+        if not mto_df.empty:
+            df["_t_up"] = df["ticker"].str.strip().str.upper()
+            mto_df = mto_df.rename(columns={"ticker": "_t_up", "delivery_pct": "_mto_dpct"})
+            df = df.merge(mto_df, on=["date", "_t_up"], how="left")
+            if "delivery_pct" in df.columns:
+                df["delivery_pct"] = df["delivery_pct"].combine_first(df["_mto_dpct"])
+            else:
+                df["delivery_pct"] = df["_mto_dpct"]
+            df = df.drop(columns=["_t_up", "_mto_dpct"])
+    if delivery_value and "delivery_pct" in df.columns:
+        turn = df["turnover"] if "turnover" in df.columns else pd.Series(np.nan, index=df.index)
+        if "volume" in df.columns:
+            turn = turn.combine_first(df["volume"] * df["close"])
+        df["delivery_value"] = turn * df["delivery_pct"] / 100.0
+        extras_added.append("delivery_value")
+
+    # Optional per-stock F&O data (rupee OI, rupee daily OI change from our own totals, put/call OI ratio)
+    if fo is not None:
+        fo_df = read_fo_folder(fo)
+        df = df.sort_values(["ticker", "date"]).reset_index(drop=True)
+        # Identify exact ex-dates where adjust_for_corporate_actions scaled prices: NSE converts F&O
+        # share-count OI on split/bonus/consolidation ex-dates, so fo_oi_chg must be NaN there while
+        # rupee fo_oi stays unaffected.
+        adj_ratio = df["adj_close"] / df["close"]
+        prev_ratio = adj_ratio.groupby(df["ticker"]).shift(1)
+        is_ex_date = prev_ratio.notna() & ~np.isclose(adj_ratio, prev_ratio, rtol=1e-9, atol=0.0)
+        if not fo_df.empty:
+            df["_t_up"] = df["ticker"].str.strip().str.upper()
+            df = df.merge(fo_df.rename(columns={"ticker": "_t_up"}), on=["date", "_t_up"], how="left")
+            df = df.drop(columns=["_t_up"])
+            prev_shares = df.groupby("ticker")["fo_fut_shares"].shift(1)
+            df["fo_oi"] = df["fo_fut_shares"] * df["close"]
+            df["fo_oi_chg"] = (df["fo_fut_shares"] - prev_shares) * df["close"]
+            df.loc[is_ex_date, "fo_oi_chg"] = np.nan
+            df = df.drop(columns=["fo_fut_shares"])
+        else:
+            df["fo_oi"] = np.nan
+            df["fo_oi_chg"] = np.nan
+            df["fo_pcr"] = np.nan
+        extras_added.extend(["fo_oi", "fo_oi_chg", "fo_pcr"])
+
+    # Optional market-wide participant OI (broadcast by date as mkt_* regime fields)
+    if participants is not None:
+        part_df = read_participant_oi_folder(participants)
+        if not part_df.empty:
+            df = df.merge(part_df, on="date", how="left")
+        else:
+            for col in _MKT_COLS:
+                df[col] = np.nan
+        extras_added.extend(_MKT_COLS)
+
+    # Optional F&O ban list (0/1 on sessions with a ban file, NaN when no file exists for that day;
+    # fo_secban_DDMMYYYY.csv is published evening before trade date t, so aligning to t is no-lookahead)
+    if fo_ban is not None:
+        ban_map = read_fo_ban_folder(fo_ban)
+        up_t = df["ticker"].str.strip().str.upper()
+        df["in_fo_ban"] = [
+            float("nan") if d not in ban_map else (1.0 if t in ban_map[d] else 0.0)
+            for d, t in zip(df["date"], up_t)
+        ]
+        extras_added.append("in_fo_ban")
+
     n_sector = 0
     if sectors:
         smap = read_sector_list(sectors)
         df["sector"] = df["ticker"].map(smap).fillna("Other")
         n_sector = int(df.loc[df["sector"] != "Other", "ticker"].nunique())
     cols = [c for c in ("date", "ticker", "open", "high", "low", "close", "adj_close", "volume", "vwap",
-                        "delivery_pct", "sector") if c in df.columns]
+                        "delivery_pct", "delivery_value", "fo_oi", "fo_oi_chg", "fo_pcr", "in_fo_ban",
+                        *_MKT_COLS, "sector") if c in df.columns]
     df = df[cols].sort_values(["date", "ticker"])
     out = Path(out)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -534,4 +909,4 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
             "days": int(df["date"].nunique()), "first": str(df["date"].min().date()),
             "last": str(df["date"].max().date()), "adjustments": n_adj, "with_sector": n_sector,
             "etfs_dropped": n_etf, "etfs_dropped_by_list": by_list, "etfs_dropped_by_isin": by_isin,
-            "out": str(out)}
+            "extras": extras_added, "out": str(out)}

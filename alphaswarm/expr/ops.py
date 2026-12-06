@@ -55,7 +55,7 @@ def _uni(ctx, shape=None) -> tuple[np.ndarray, bool]:
     if ctx.universe is None:
         return np.ones(shape, dtype=np.bool_), False
     return np.ascontiguousarray(ctx.universe, dtype=np.bool_), True
-UNITS = ("price", "volume", "dimensionless")
+UNITS = ("price", "volume", "value", "dimensionless")
 
 
 @dataclass
