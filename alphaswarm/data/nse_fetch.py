@@ -270,7 +270,8 @@ def fetch_monthly_isins(start: dt.date, end: dt.date, bhavcopy_dir: str | Path,
     isin_dir = Path(isin_dir) if isin_dir is not None else bhavcopy_dir / "isin"
     isin_dir.mkdir(parents=True, exist_ok=True)
 
-    # Months already cached under isin_dir (never fetched twice)
+    # Months already cached under isin_dir (never fetched twice), plus months whose price folder
+    # already holds a classic/UDiFF file (those already carry ISINs and are read directly by import_nse).
     have_months: set[tuple[int, int]] = set()
     for p in isin_dir.iterdir():
         if p.is_file() and (_UDIFF_RE.match(p.name) or _CLASSIC_RE.match(p.name)):
@@ -286,6 +287,8 @@ def fetch_monthly_isins(start: dt.date, end: dt.date, bhavcopy_dir: str | Path,
                 d = _file_date(p.name)
                 if d is not None and start <= d <= end:
                     known_days.setdefault((d.year, d.month), []).append(d)
+                    if _UDIFF_RE.match(p.name) or _CLASSIC_RE.match(p.name):
+                        have_months.add((d.year, d.month))
     for k in known_days:
         known_days[k] = sorted(set(known_days[k]))
 

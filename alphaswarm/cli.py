@@ -635,7 +635,8 @@ def cmd_fetch_nse(args) -> int:
                    sectors=sectors, actions=actions, etfs=etfs, isins=isin_dir,
                    delivery_value="delivery" in extras, mto=mto_dir, fo=fo_dir, participants=part_dir,
                    fo_ban=ban_dir, universe_top_n=_nse_universe_top_n(args.config))
-    print(f"built {s['out']}: {s['stocks']} stocks x {s['days']} days ({s['first']} to {s['last']}), "
+    print(f"built {s['out']} ({s['out_mb']:.1f} MB, peak RAM {s['peak_mem_mb']:.0f} MB): "
+          f"{s['stocks']} stocks x {s['days']} days ({s['first']} to {s['last']}), "
           f"{s['adjustments']} split/bonus adjustments, {s['etfs_dropped']} ETFs dropped "
           f"({len(s['etfs_dropped_by_list'])} from list, {len(s['etfs_dropped_by_isin'])} extra by INF ISIN)"
           + (f", {s['with_sector']} stocks with a sector" if sectors else "")
@@ -667,7 +668,8 @@ def cmd_import_nse(args) -> int:
         print(f"  skipped {msg}")
     if len(r["skipped"]) > 5:
         print(f"  ... and {len(r['skipped']) - 5} more skipped")
-    print(f"wrote {r['out']}\nnext: alphaswarm run --data {r['out']} --config configs/nse.toml --state runs/nse")
+    print(f"wrote {r['out']} ({r['out_mb']:.1f} MB, peak RAM {r['peak_mem_mb']:.0f} MB)\n"
+          f"next: alphaswarm run --data {r['out']} --config configs/nse.toml --state runs/nse")
     return 0
 
 

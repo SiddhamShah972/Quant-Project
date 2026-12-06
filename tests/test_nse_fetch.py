@@ -174,6 +174,13 @@ def test_fetch_monthly_isins(tmp_path, monkeypatch):
     r2 = fetch_monthly_isins(dt.date(2024, 6, 1), dt.date(2024, 8, 5), bhav, opener=arc)
     assert r2["downloaded"] == 0 and r2["already_had"] == 3 and len(arc.requests) == n_req, "cached months skipped"
 
+    # A month that already has a classic bhavcopy in bhavcopy_dir is NOT fetched again into bhavcopy/isin/
+    d_old = dt.date(2018, 5, 2)
+    (bhav / "cm02MAY2018bhav.csv.zip").write_bytes(_classic_zip(d_old))
+    before = len(arc.requests)
+    r3 = fetch_monthly_isins(dt.date(2018, 5, 1), dt.date(2018, 5, 31), bhav, opener=arc)
+    assert r3["downloaded"] == 0 and r3["already_had"] == 1 and len(arc.requests) == before
+
 
 def _fo_classic_zip(day, ref=None):
     ref = ref or day

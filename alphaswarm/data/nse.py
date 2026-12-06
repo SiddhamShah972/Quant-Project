@@ -267,7 +267,7 @@ def _clean_ratio(g_open: float, g_close: float, tol: float = 0.1) -> float | Non
     return float(cand[np.argmin(np.abs(np.log(g_close / cand)))])
 
 
-def adjust_for_corporate_actions(df, actions=None):
+def adjust_for_corporate_actions(df, actions=None, stats: dict | None = None):
     """Add ``adj_close``: closes before each split, bonus or demerger scaled so that returns across it are right.
 
     * ``actions`` (from :func:`read_corporate_actions`) are applied after a check against the prices:
@@ -278,7 +278,8 @@ def adjust_for_corporate_actions(df, actions=None):
       bands make such gaps impossible without one) is treated as one: at the nearest standard split/bonus
       ratio when it matches, else at the gap itself; each such inference is logged.
 
-    Returns (frame, number of adjustments applied).
+    Returns (frame, number of adjustments applied). When ``stats`` dict is provided, populates
+    per-year counts ``recorded_by_year`` and ``gap_by_year``.
     """
     import pandas as pd
 
@@ -286,6 +287,8 @@ def adjust_for_corporate_actions(df, actions=None):
     df["adj_close"] = df["close"]
     factor = pd.Series(1.0, index=df.index)
     applied = 0
+    rec_by_year: dict[int, int] = {}
+    gap_by_year: dict[int, int] = {}
     ref = df["open"].where(df["open"] > 0, df["close"]) if "open" in df.columns else df["close"]
     prev = df.groupby("ticker")["close"].shift(1)
     sessions = np.sort(df["date"].unique())
@@ -302,14 +305,17 @@ def adjust_for_corporate_actions(df, actions=None):
             pc, r = prev.iat[i], ref.iat[i]
             if not (pc > 0 and r > 0):
                 continue
+            yr = int(pd.Timestamp(df.at[i, "date"]).year)
             if np.isnan(fac):  # demerger: the opening gap is the value spun off
                 if r < pc:
                     factor.iat[i] *= r / pc
                     applied += 1
+                    rec_by_year[yr] = rec_by_year.get(yr, 0) + 1
                 continue
             if abs(np.log(r / (pc * fac))) < abs(np.log(r / pc)) or abs(np.log(fac)) < 0.02:
                 factor.iat[i] *= fac
                 applied += 1
+                rec_by_year[yr] = rec_by_year.get(yr, 0) + 1
             else:
                 log.warning("%s %s: corporate action (x%.4f) does not match the prices (%.2f -> %.2f): not applied",
                             tic, ex.date(), fac, pc, r)
@@ -322,12 +328,18 @@ def adjust_for_corporate_actions(df, actions=None):
         fac = _clean_ratio(g, float(cgap[i])) or g
         factor.iat[i] *= fac
         applied += 1
+        d_ts = pd.Timestamp(df.at[i, "date"])
+        yr = int(d_ts.year)
+        gap_by_year[yr] = gap_by_year.get(yr, 0) + 1
         log.warning("%s %s: %+.0f%% overnight gap with no corporate action in NSE's files: adjusted as x%.4f%s",
-                    df.at[i, "ticker"], pd.Timestamp(df.at[i, "date"]).date(), 100 * (g - 1), fac,
+                    df.at[i, "ticker"], d_ts.date(), 100 * (g - 1), fac,
                     " (a standard split/bonus ratio)" if fac != g else " (the gap itself)")
     # every price before an ex-date is scaled by that date's factor: reverse cumulative product, excluding today
     g = factor[::-1].groupby(df["ticker"][::-1]).cumprod()[::-1]
     df["adj_close"] = df["close"] * (g / factor)
+    if stats is not None:
+        stats["recorded_by_year"] = rec_by_year
+        stats["gap_by_year"] = gap_by_year
     return df, applied
 
 
@@ -401,6 +413,48 @@ def read_isin_map(paths, series: tuple[str, ...] = ("EQ", "BE")) -> dict[str, se
     return mapping
 
 
+def _peak_rss_mb() -> float:
+    """Peak process resident memory in MB (stdlib only: Win32 GetProcessMemoryInfo or POSIX rusage)."""
+    import sys
+
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _PMC(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD),
+                    ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+
+            pmc = _PMC()
+            pmc.cb = ctypes.sizeof(pmc)
+            h = ctypes.windll.kernel32.GetCurrentProcess()
+            if ctypes.windll.psapi.GetProcessMemoryInfo(h, ctypes.byref(pmc), pmc.cb):
+                return round(pmc.PeakWorkingSetSize / 2**20, 1)
+        except Exception:
+            return 0.0
+    else:
+        try:
+            import resource
+
+            ru = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            # Linux reports KiB, macOS reports bytes
+            return round(ru / (2**20 if sys.platform == "darwin" else 1024), 1)
+        except Exception:
+            return 0.0
+    return 0.0
+
+
 def _point_in_time_top(df, top: int, adv_window: int):
     """Tickers ever among the daily ``top`` most traded, measured point-in-time.
 
@@ -409,14 +463,19 @@ def _point_in_time_top(df, top: int, adv_window: int):
     split/bonus adjustment because the loader scales volume inversely with ``adj_close / close``),
     counting missing or non-positive days as 0 and ranking only stocks that traded on day ``t``.
     """
-    dv = (df["volume"] * df["close"]).where((df["volume"] > 0) & (df["close"] > 0), 0.0)
-    wide = df.assign(_dv=dv).pivot(index="date", columns="ticker", values="_dv").sort_index()
-    vals = wide.to_numpy(dtype=np.float64, copy=False)
-    active = np.isfinite(vals) & (vals > 0)
-    vals = np.where(active, vals, 0.0)
-    T, N = vals.shape
+    dates = np.sort(df["date"].unique())
+    tickers = np.sort(df["ticker"].unique())
+    T, N = len(dates), len(tickers)
     if top >= N:
-        return wide.columns
+        return tickers
+    r_idx = np.searchsorted(dates, df["date"].to_numpy())
+    c_idx = np.searchsorted(tickers, df["ticker"].to_numpy())
+    vol = df["volume"].to_numpy(dtype=np.float64, copy=False)
+    cls = df["close"].to_numpy(dtype=np.float64, copy=False)
+    dv = np.where((vol > 0) & (cls > 0) & np.isfinite(vol) & np.isfinite(cls), vol * cls, 0.0)
+    vals = np.zeros((T, N), dtype=np.float64)
+    vals[r_idx, c_idx] = dv
+    active = vals > 0.0
     c = np.cumsum(vals, axis=0)
     adv = c.copy()
     if adv_window < T:
@@ -425,7 +484,8 @@ def _point_in_time_top(df, top: int, adv_window: int):
     score = np.where(active, adv, -np.inf)
     rank = np.argsort(np.argsort(-score, axis=1, kind="stable"), axis=1, kind="stable")
     keep = (active & (rank < top)).any(axis=0)
-    return wide.columns[keep]
+    del vals, c, adv, score, rank
+    return tickers[keep]
 
 
 _MKT_COLS = (
@@ -781,6 +841,9 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
     if not frames:
         raise BhavcopyError("no usable bhavcopy files: " + "; ".join(bad[:3]))
     df = pd.concat(frames, ignore_index=True)
+    frames.clear()
+    if not delivery_value and "turnover" in df.columns:
+        df = df.drop(columns=["turnover"])
     if "series" in df.columns:  # a stock in two series on one day (rare): keep the first series asked for
         rank = {s.upper(): i for i, s in enumerate(series)}
         df["_r"] = df["series"].str.upper().map(rank).fillna(len(rank))
@@ -823,7 +886,40 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
     if acts is None or acts.empty:
         log.warning("no corporate-action files: prices are NOT adjusted for splits and bonuses "
                     "(fetch-nse downloads them; or pass --actions)")
-    df, n_adj = adjust_for_corporate_actions(df, acts)
+    adj_stats: dict = {}
+    df, n_adj = adjust_for_corporate_actions(df, acts, stats=adj_stats)
+
+    # Per-year health summary (sessions, corporate-action files, and inferred split gaps)
+    action_files_by_year: dict[int, int] = {}
+    if actions and Path(actions).is_dir():
+        for f in Path(actions).glob("[Bb][Cc]*.csv"):
+            fd = _bc_file_date(f.name)
+            if fd != dt.date.min:
+                action_files_by_year[fd.year] = action_files_by_year.get(fd.year, 0) + 1
+    sess_by_year = df.groupby(df["date"].dt.year)["date"].nunique().to_dict()
+    stk_by_year = df.groupby(df["date"].dt.year)["ticker"].nunique().to_dict()
+    all_years = sorted(sess_by_year)
+    years_summary: dict[int, dict] = {}
+    for yr in all_years:
+        n_sess = int(sess_by_year[yr])
+        n_stk = int(stk_by_year[yr])
+        n_ca_files = int(action_files_by_year.get(yr, 0))
+        n_rec = int(adj_stats.get("recorded_by_year", {}).get(yr, 0))
+        n_gap = int(adj_stats.get("gap_by_year", {}).get(yr, 0))
+        years_summary[int(yr)] = {
+            "sessions": n_sess,
+            "stocks": n_stk,
+            "action_files": n_ca_files,
+            "recorded_adjustments": n_rec,
+            "gap_adjustments": n_gap,
+        }
+        if len(all_years) >= 3 and all_years[0] < yr < all_years[-1] and n_sess < 200:
+            log.warning("year %d has only %d trading sessions (possible missing bhavcopy files)", yr, n_sess)
+        if actions and n_ca_files == 0:
+            log.warning("year %d has 0 corporate-action (Bc*.csv) files: relying on the gap safety net for splits", yr)
+        if n_gap > 10:
+            log.warning("year %d had %d unrecorded gap adjustments (check corporate-action files for that year)",
+                        yr, n_gap)
 
     extras_added: list[str] = []
     # Optional delivery backfill (MTO) + derived delivery_value (in rupees, split-invariant)
@@ -905,8 +1001,11 @@ def import_nse(paths, out: str | Path, series: tuple[str, ...] = ("EQ", "BE"), t
     tmp = out.parent / f".{out.name}.tmp"
     df.to_csv(tmp, index=False, date_format="%Y-%m-%d")
     fsutil.replace(tmp, out)
+    out_mb = round(out.stat().st_size / 2**20, 1)
+    peak_mem_mb = _peak_rss_mb()
     return {"files": len(files), "skipped": bad, "rows": len(df), "stocks": int(df["ticker"].nunique()),
             "days": int(df["date"].nunique()), "first": str(df["date"].min().date()),
             "last": str(df["date"].max().date()), "adjustments": n_adj, "with_sector": n_sector,
             "etfs_dropped": n_etf, "etfs_dropped_by_list": by_list, "etfs_dropped_by_isin": by_isin,
-            "extras": extras_added, "out": str(out)}
+            "extras": extras_added, "years": years_summary, "out_mb": out_mb, "peak_mem_mb": peak_mem_mb,
+            "out": str(out)}

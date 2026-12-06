@@ -277,8 +277,9 @@ alphaswarm autopilot --config examples/autopilot_live.toml --replay --replay-sta
 Individual stages can also be run by hand:
 
 ```bash
-alphaswarm run      --data prices.parquet --state runs/us --rounds 40   # one research campaign + report
-alphaswarm signals  --data prices.parquet --state runs/us --out targets.csv
+alphaswarm run         --data prices.parquet --state runs/us --rounds 40   # one research campaign + report
+alphaswarm walkforward --data prices.parquet --config configs/nse.toml --state runs/wf --rounds 40  # K sequential OOS windows
+alphaswarm signals     --data prices.parquet --state runs/us --out targets.csv
 alphaswarm health   --data prices.parquet --state runs/us              # exit code 2 if a factor broke
 alphaswarm library  --state runs/us
 alphaswarm evaluate --data prices.parquet "cs_rank(neg(ts_sum(returns, 5)))"
@@ -344,7 +345,7 @@ What it does, and why each step matters for accuracy:
 - **Sectors** come from NSE's Nifty 500 list, so stocks are compared within their industry. Stocks not on today's list are kept, which avoids survivorship bias.
 - Downloads are polite: one request at a time, with a pause. Downloaded days and known holidays are remembered.
 
-To use files you downloaded yourself, run `alphaswarm import-nse <folder> --actions <folder of Bc files> --sectors ind_nifty500list.csv`. `configs/nse.toml` is long-only (the top 20% of stocks, fully invested) with a point-in-time liquid universe (`top_n = 300`, `adv_window = 63`, `min_history = 120`, `min_dollar_volume = 5e7`, `min_price = 0.0`), 248 sessions a year, Indian trading costs (about 15 bps a side) and rupee capital. `--long-only` turns long-only on for any run. Long-only reports add an equal-weight market benchmark and the active return and information ratio above it, because most of a long-only book's return is the market's.
+To use files you downloaded yourself, run `alphaswarm import-nse <folder> --actions <folder of Bc files> --sectors ind_nifty500list.csv`. `configs/nse.toml` is long-only (the top 20% of stocks, fully invested) with weekly calendar rebalancing (`rebalance = "weekly"`: first trading session of each calendar week, holding shares with natural return drift and zero trading cost on hold days; `daily` and `monthly` are also supported), a point-in-time liquid universe (`top_n = 300`, `adv_window = 63`, `min_history = 120`, `min_dollar_volume = 5e7`, `min_price = 0.0`), 248 sessions a year, Indian trading costs (about 15 bps a side), `embargo = 10` (validated `>= delay + holding period`), and rupee capital. `--long-only` turns long-only on for any run: in addition to every existing long-short critic gate, each candidate factor must also have positive long-only active return above the equal-weight universe on validation (in the profitable long-short direction), with its long-only active Sharpe and deflated Sharpe shown in the report. Long-only reports add an equal-weight market benchmark and the active return and information ratio above it, because most of a long-only book's return is the market's. For multi-period out-of-sample testing, run `alphaswarm walkforward --data data/nse.csv --config configs/nse.toml --state runs/nse-wf --rounds 40` (folds where no factor survives the critic hold the equal-weight market with active return 0, labelled `no signal → market` and counted as `no edge`). For 10–15 year histories (`alphaswarm fetch-nse --years 15`), pre-2019 sessions use NSE's classic bhavcopy and `PR*.zip` corporate-action archives, and the importer logs per-year session/corporate-action health warnings plus table size and peak memory.
 
 ---
 

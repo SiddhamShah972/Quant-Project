@@ -560,3 +560,47 @@ def test_monthly_isin_file_drops_renamed_etf_from_full_bhavcopies(tmp_path):
     assert r["etfs_dropped_by_isin"] == ["AXISILVER", "SETFNIF50"]
     panel = load_table(tmp_path / "nse.csv")
     assert set(panel.assets) == set(equities), "real GOLD companies (INE ISIN) kept; renamed ETFs (INF ISIN) dropped"
+
+
+def test_old_classic_bhavcopy_no_isin_missing_ca_year_warning_and_gap_safety_net(tmp_path, caplog):
+    """Pre-2012 classic bhavcopies (no ISIN) + a year missing Bc files log warnings and still catch splits."""
+    bhav = tmp_path / "bhav"
+    bhav.mkdir()
+    ca = tmp_path / "ca"
+    ca.mkdir()
+
+    # 2011 (25 sessions, no ISIN column, NO Bc files, unrecorded 1:2 split on day 12) + 2012 (5 sessions, Bc file)
+    days_2011 = pd.bdate_range("2011-11-21", periods=25)
+    days_2012 = pd.bdate_range("2012-01-02", periods=5)
+    all_days = list(days_2011) + list(days_2012)
+    split_day = days_2011[12]
+
+    for d in all_days:
+        px = 100.0 if d < split_day else 50.0  # unrecorded 1:2 split in 2011
+        # 2010-2011 classic layout (11 cols, no TOTALTRADES / ISIN)
+        text = (
+            "SYMBOL,SERIES,OPEN,HIGH,LOW,CLOSE,LAST,PREVCLOSE,TOTTRDQTY,TOTTRDVAL,TIMESTAMP,\n"
+            f"OLDCO,EQ,{px},{px},{px},{px},{px},{px},100000,{px * 100000},{d:%d-%b-%Y},\n".upper()
+        )
+        name = f"cm{d:%d}{d:%b}{d:%Y}bhav.csv.zip".upper().replace("CM", "cm").replace("BHAV.CSV.ZIP", "bhav.csv.zip")
+        with zipfile.ZipFile(bhav / name, "w") as z:
+            z.writestr(name[:-4], text)
+
+    # Provide a Bc corporate-action file ONLY for 2012, leaving 2011 with 0 Bc files
+    (ca / "Bc020112.csv").write_text(
+        "SERIES,SYMBOL,SECURITY,RECORD_DT,BC_STRT_DT,BC_END_DT,EX_DT,ND_STRT_DT,ND_END_DT,PURPOSE\n"
+    )
+
+    with caplog.at_level("WARNING"):
+        r = import_nse([bhav], tmp_path / "out.csv", min_days=10, actions=ca)
+
+    assert "year 2011 has 0 corporate-action" in caplog.text
+    assert r["years"][2011]["action_files"] == 0
+    assert r["years"][2011]["gap_adjustments"] == 1
+    assert r["years"][2012]["action_files"] == 1
+    assert r["out_mb"] >= 0.0 and r["peak_mem_mb"] >= 0.0
+
+    # Unrecorded split in 2011 was still adjusted smoothly by the gap safety net
+    panel = load_table(tmp_path / "out.csv")
+    rets = panel.returns()[:, 0]
+    assert np.nanmax(np.abs(rets)) < 0.01, "gap safety net must remove the unrecorded -50% split jump"
