@@ -135,11 +135,15 @@ def write_report(swarm, holdout: dict | None, out_dir: str | Path | None = None)
             ["Execution", f"delay {cfg.backtest.delay} day(s), rebalance {cfg.backtest.rebalance}, "
                           f"cost {cfg.backtest.cost_bps} bps per unit traded, "
                           + (f"borrow {cfg.backtest.borrow_bps:g} bps a year on shorts, " if cfg.backtest.borrow_bps > 0
-                             else "") + f"{cfg.backtest.neutralize}-neutral, dollar-neutral, gross 1"],
+                             else "") + f"{cfg.backtest.neutralize}-neutral, "
+                          + (f"factors screened long-short + gated long-only (top {cfg.portfolio.top_fraction:.0%}); "
+                             "portfolio long-only" if cfg.portfolio.long_only else "dollar-neutral, gross 1")],
             ["Compute", _compute_text(swarm)],
             ["Risk overlay", _risk_text(cfg.risk)],
             ["Critic", f"val Sharpe ≥ {cfg.critic.min_val_sharpe}, DSR ≥ {cfg.critic.min_dsr}, "
-                       f"max abs corr to library ≤ {cfg.critic.max_corr}, cost drag ≤ {cfg.critic.max_cost_drag:.0%}"],
+                       f"max abs corr to library ≤ {cfg.critic.max_corr}, cost drag ≤ {cfg.critic.max_cost_drag:.0%}"
+                       + (f", long-only active val SR {'>' if cfg.critic.min_long_only_val_sharpe == 0 else '≥'} "
+                          f"{cfg.critic.min_long_only_val_sharpe:g}" if cfg.portfolio.long_only else "")],
         ],
     ))
     w("")
@@ -190,18 +194,36 @@ def write_report(swarm, holdout: dict | None, out_dir: str | Path | None = None)
     w("")
     facs = holdout["factors"] if holdout else []
     if facs:
+        has_lo = cfg.portfolio.long_only and any(f.get("long_only") for f in facs)
         rows = []
         for f in facs:
-            rows.append([f"`{f['expr']}`", f["origin"], _f(f["train"]["sharpe"]), _f(f["validation"]["sharpe"]),
-                         _f(f["test"]["sharpe"]), _f(f["dsr"], 3), _f(f["validation"]["ic"], 4),
-                         _f(f["validation"]["turnover"], 2)])
-        w(_table(["Expression", "Origin", "Train SR", "Val SR", "Test SR", "DSR", "Val IC", "Turnover"], rows))
+            row = [f"`{f['expr']}`", f["origin"], _f(f["train"]["sharpe"]), _f(f["validation"]["sharpe"]),
+                   _f(f["test"]["sharpe"]), _f(f["dsr"], 3), _f(f["validation"]["ic"], 4),
+                   _f(f["validation"]["turnover"], 2)]
+            if has_lo:
+                lo = f.get("long_only") or {}
+                row += [_f((lo.get("validation") or {}).get("sharpe")), _f(lo.get("val_dsr"), 3),
+                        _f((lo.get("test") or {}).get("sharpe"))]
+            rows.append(row)
+        headers = ["Expression", "Origin", "Train SR", "Val SR", "Test SR", "DSR", "Val IC", "Turnover"]
+        if has_lo:
+            headers += ["LO Active Val SR", "LO Active DSR", "LO Active Test SR"]
+        w(_table(headers, rows))
     else:
         lib = kb.active_factors()
         if lib:
-            rows = [[f"`{r.expr}`", r.origin, _f(r.train.get("sharpe")), _f(r.validation.get("sharpe")), _f(r.dsr, 3)]
-                    for r in lib]
-            w(_table(["Expression", "Origin", "Train SR", "Val SR", "DSR"], rows))
+            has_lo = cfg.portfolio.long_only and any(r.long_only for r in lib)
+            rows = []
+            for r in lib:
+                row = [f"`{r.expr}`", r.origin, _f(r.train.get("sharpe")), _f(r.validation.get("sharpe")), _f(r.dsr, 3)]
+                if has_lo:
+                    lo = r.long_only or {}
+                    row += [_f(lo.get("val_active_sharpe")), _f(lo.get("val_active_dsr"), 3)]
+                rows.append(row)
+            headers = ["Expression", "Origin", "Train SR", "Val SR", "DSR"]
+            if has_lo:
+                headers += ["LO Active Val SR", "LO Active DSR"]
+            w(_table(headers, rows))
         else:
             w("No factor passed the critic. On a market without exploitable structure, that is the correct outcome.")
     w("")

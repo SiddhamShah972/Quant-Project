@@ -28,6 +28,7 @@ __all__ = [
     "borrow_cost",
     "borrow_per_bar",
     "long_only_weights",
+    "long_only_factor_run",
     "benchmark_run",
     "REBALANCE_HOLDING_DAYS",
     "rebalance_holding_days",
@@ -348,6 +349,27 @@ def benchmark_run(bt: "Backtester") -> FactorRun:
     n = u.sum(axis=1, keepdims=True)
     w = np.divide(u.astype(np.float64), n, out=np.zeros(u.shape), where=n > 0)
     return bt.run(None, weights=w)
+
+
+def long_only_factor_run(bt: "Backtester", signal: np.ndarray, top_fraction: float = 0.3,
+                         bench: FactorRun | None = None) -> tuple[FactorRun, FactorRun]:
+    """Long-only book and its active return above the equal-weight benchmark for an oriented signal.
+
+    ``signal`` must already be oriented in the profitable long-short direction (higher = buy).
+    Returns ``(long_only_run, active_run)`` where ``active_run.pnl_net == long_only_run.pnl_net - bench.pnl_net``.
+    """
+    w_ls, _ = bt.weights(signal, apply_rebalance=False)
+    w_lo = long_only_weights(w_ls, top_fraction)
+    lo_run = bt.run(signal, weights=w_lo, apply_rebalance=True)
+    b = bench if bench is not None else benchmark_run(bt)
+    active = FactorRun(
+        pnl_gross=lo_run.pnl_net - b.pnl_net,
+        cost=np.zeros_like(lo_run.cost),
+        turnover=lo_run.turnover,
+        ic=lo_run.ic,
+        coverage=lo_run.coverage,
+    )
+    return lo_run, active
 
 
 def long_only_weights(w: np.ndarray, top_fraction: float = 0.3) -> np.ndarray:

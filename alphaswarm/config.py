@@ -72,6 +72,7 @@ class CriticConfig:
     replace_margin: float = 0.25  # Sharpe improvement needed to replace a correlated factor
     max_library: int = 30
     max_style_r2: float = 1.0  # reject factors whose returns are this much explained by known styles (1.0 = off)
+    min_long_only_val_sharpe: float = 0.0  # when portfolio.long_only is on, require factor long-only active val SR > 0 (>= if > 0)
 
 
 @dataclass
@@ -332,6 +333,7 @@ def _problems(c: "RunConfig") -> list[str]:
     between(cr.min_dsr, "critic.min_dsr", 0, 1)
     at_least(cr.min_val_days, "critic.min_val_days", 1)
     at_least(cr.max_library, "critic.max_library", 1)
+    at_least(cr.min_long_only_val_sharpe, "critic.min_long_only_val_sharpe", 0)
     one_of(cr.dsr_variance, "critic.dsr_variance", {"null", "empirical"})
     pf = c.portfolio
     need(bool(pf.methods) and set(pf.methods) <= {"equal", "icir", "mvo"},

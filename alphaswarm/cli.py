@@ -151,7 +151,9 @@ def cmd_health(args) -> int:
 
 
 def cmd_evaluate(args) -> int:
-    from .analytics.backtest import make_segments
+    import numpy as np
+
+    from .analytics.backtest import benchmark_run, long_only_factor_run, make_segments
     from .orchestrator import _eval_stack, load_panel
     from .analytics.portfolio import factor_signal
 
@@ -159,13 +161,25 @@ def cmd_evaluate(args) -> int:
     panel = load_panel(cfg.data)
     _, _, ev, bt = _eval_stack(panel, cfg, cfg.cache_mb * 2**20)
     seg = make_segments(panel.T, cfg.split, cfg.backtest.delay, cfg.backtest.rebalance)
+    bench = benchmark_run(bt) if cfg.portfolio.long_only else None
     for expr in args.expr:
-        run = bt.run(factor_signal(ev, expr))
+        sig = factor_signal(ev, expr)
+        run = bt.run(sig)
         print(expr)
         for name in ("train", "validation", "test") if args.all_segments else ("train",):
             st = run.stats(getattr(seg, name))
             print(f"  {name:10s} net SR {st['sharpe']:6.2f} | gross {st['sharpe_gross']:6.2f} | IC {st['ic']:.4f} "
                   f"| turnover {st['turnover']:.2f} | maxDD {st['max_drawdown']:.1%}")
+        if cfg.portfolio.long_only:
+            # Orient in the direction the long-short test found profitable on train
+            gross_tr = run.pnl_gross[seg.train]
+            oriented_sig = -sig if (np.isfinite(gross_tr).any() and float(np.nanmean(gross_tr)) < 0) else sig
+            lo_run, active = long_only_factor_run(bt, oriented_sig, cfg.portfolio.top_fraction, bench=bench)
+            for name in ("train", "validation", "test") if args.all_segments else ("train",):
+                ast = active.stats(getattr(seg, name))
+                lst = lo_run.stats(getattr(seg, name))
+                print(f"  {name + ' LO':10s} act SR {ast['sharpe']:6.2f} | actRet {ast['ann_return']:+6.1%} "
+                      f"| LO SR {lst['sharpe']:6.2f} | turnover {lst['turnover']:.2f}")
     if args.all_segments:
         print("note: looking at validation/test outside the swarm spends their statistical value.")
     return 0
