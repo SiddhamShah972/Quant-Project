@@ -25,6 +25,7 @@ __all__ = [
     "LLMConfig",
     "AutopilotConfig",
     "RealtimeConfig",
+    "WalkForwardConfig",
     "ComputeConfig",
     "RunConfig",
 ]
@@ -214,6 +215,17 @@ class RealtimeConfig:
 
 
 @dataclass
+class WalkForwardConfig:
+    """Sequential out-of-sample walk-forward evaluation (see alphaswarm/walkforward.py)."""
+
+    window_days: int = 252  # trading sessions per sequential out-of-sample test window (~1 year)
+    min_train_days: int = 750  # minimum sessions before the first test window (~3 years)
+    step_days: int = 0  # sessions between window starts (0 = non-overlapping, equal to window_days)
+    lookback_days: int = 0  # rolling research window in sessions (0 = expanding from start of history)
+    min_window_days: int = 60  # minimum sessions required to keep a trailing final window
+
+
+@dataclass
 class ComputeConfig:
     cpu: str = "auto"  # auto (compiled numba kernels when installed) | numba | numpy
     gpu: str = "auto"  # auto: calibrate and use only if correct and faster | on | off
@@ -242,6 +254,7 @@ class RunConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
     realtime: RealtimeConfig = field(default_factory=RealtimeConfig)
+    walkforward: WalkForwardConfig = field(default_factory=WalkForwardConfig)
     compute: ComputeConfig = field(default_factory=ComputeConfig)
     state_dir: str = "runs/default"
     cache_mb: int = 512  # sub-expression cache budget per evaluator
@@ -372,6 +385,13 @@ def _problems(c: "RunConfig") -> list[str]:
         at_least(getattr(rt, name), f"realtime.{name}", 0)
     at_least(rt.poll_seconds, "realtime.poll_seconds", 1e-3)
     at_least(rt.max_bar_file_mb, "realtime.max_bar_file_mb", 1e-3)
+    wf = c.walkforward
+    at_least(wf.window_days, "walkforward.window_days", 60)
+    at_least(wf.min_train_days, "walkforward.min_train_days", 200)
+    at_least(wf.step_days, "walkforward.step_days", 0)
+    at_least(wf.lookback_days, "walkforward.lookback_days", 0)
+    at_least(wf.min_window_days, "walkforward.min_window_days", 20)
+    need(wf.min_window_days <= wf.window_days, "walkforward.min_window_days must be <= walkforward.window_days")
     al = c.alerts
     at_least(al.min_interval_seconds, "alerts.min_interval_seconds", 0)
     at_least(al.timeout_seconds, "alerts.timeout_seconds", 1e-3)

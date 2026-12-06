@@ -48,6 +48,13 @@ def _load_cfg(args) -> RunConfig:
         ap.interval_minutes = args.interval
     if getattr(args, "lookback", None) is not None:
         ap.lookback_days = args.lookback
+        cfg.walkforward.lookback_days = args.lookback
+    if getattr(args, "window_days", None) is not None:
+        cfg.walkforward.window_days = args.window_days
+    if getattr(args, "min_train_days", None) is not None:
+        cfg.walkforward.min_train_days = args.min_train_days
+    if getattr(args, "step_days", None) is not None:
+        cfg.walkforward.step_days = args.step_days
     if getattr(args, "capital", None) is not None and hasattr(ap, "capital"):
         ap.capital = args.capital
     if getattr(args, "simulate_fills", None) is not None:
@@ -100,6 +107,32 @@ def cmd_run(args) -> int:
         print("portfolio net Sharpe  train {:.2f} | validation {:.2f} | test (holdout) {:.2f}".format(
             p["train"]["sharpe"], p["validation"]["sharpe"], p["test"]["sharpe"]))
     print(f"report: {path}   ({time.time() - t0:.0f}s)")
+    return 0
+
+
+def cmd_walkforward(args) -> int:
+    from .walkforward import run_walkforward
+
+    cfg = _load_cfg(args)
+    t0 = time.time()
+
+    def show(info: dict) -> None:
+        pm, am = info["portfolio"], info["active"]
+        sr = f"{pm['sharpe']:+.2f}" if math.isfinite(pm["sharpe"]) else "  –  "
+        ret = f"{100 * pm['total_return']:+6.1f}%" if math.isfinite(pm["total_return"]) else "   –   "
+        act = f"{100 * am['total_return']:+6.1f}%" if math.isfinite(am["total_return"]) else "   –   "
+        print(
+            f"fold {info['fold']:>2} | {info['test_start']} → {info['test_end']} | {info['label']:<20} | "
+            f"net SR {sr} | ret {ret} | active {act} | {info['outcome']} ({info['seconds']:.1f}s)",
+            flush=True,
+        )
+
+    res = run_walkforward(cfg, rounds=args.rounds, progress=None if args.quiet else show)
+    cnt = res["counts"]
+    print(
+        f"\nwalk-forward: {cnt['total']} windows | positive active {cnt['positive_active']} | "
+        f"no edge {cnt['no_edge']} | report: {res['report']} ({time.time() - t0:.0f}s)"
+    )
     return 0
 
 
@@ -697,6 +730,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-holdout", action="store_true", help="skip the one-time test-set evaluation")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser("walkforward", help="K-window sequential out-of-sample walk-forward evaluation")
+    data_args(p)
+    p.add_argument("--state", help="output directory for per-fold states and walkforward_report.md")
+    p.add_argument("--rounds", type=int, help="research rounds per fold")
+    p.add_argument("--seed", type=int)
+    p.add_argument("--cost-bps", type=float)
+    p.add_argument("--rebalance", choices=["daily", "weekly", "monthly"],
+                   help="rebalance schedule: daily, weekly or monthly")
+    p.add_argument("--window-days", type=int, help="trading sessions per out-of-sample window (default 252)")
+    p.add_argument("--min-train-days", type=int, help="minimum sessions before the first window (default 750)")
+    p.add_argument("--step-days", type=int, help="sessions between windows (0 = non-overlapping)")
+    p.add_argument("--lookback", type=int, help="rolling research window in sessions (0 = expanding)")
+    p.add_argument("--llm", action="store_true", help="enable the Claude research agent")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(fn=cmd_walkforward)
 
     p = sub.add_parser("library", help="show the factor library")
     p.add_argument("--state", required=True)
