@@ -30,7 +30,7 @@ from typing import Any
 
 import numpy as np
 
-from ..analytics.backtest import BacktestConfig, Backtester, borrow_per_bar
+from ..analytics.backtest import BacktestConfig, Backtester, borrow_per_bar, drift_step, is_rebalance_bar
 from ..analytics.metrics import sharpe, summarize_returns
 from ..analytics.portfolio import PortfolioSpec
 from ..bus import Message, MessageBus
@@ -189,7 +189,8 @@ def _generic_stack(cfg: RunConfig, panel: MarketPanel, spec_d: dict | None):
     bcfg = BacktestConfig(**spec_d["backtest"]) if spec_d and spec_d.get("backtest") else cfg.backtest
     uni = build_universe(panel, ucfg)
     ectx = EvalContext(universe=uni, groups=panel.groups, min_assets=bcfg.min_assets)
-    return uni, Evaluator(panel.fields, ectx), Backtester(panel.forward_returns(bcfg.delay), uni, ectx, bcfg)
+    return uni, Evaluator(panel.fields, ectx), Backtester(panel.forward_returns(bcfg.delay), uni, ectx, bcfg,
+                                                        dates=panel.dates)
 
 
 def read_track_record(state_dir: Path) -> list[dict]:
@@ -562,7 +563,7 @@ class ExecutionAgent(PipelineAgent):
             ch = next(c for c in p.state["champions"] if c["version"] == version)
             try:
                 spec, bcfg, uni, ev, bt = build_stack(ch["spec"], panel)
-                sig, w = spec_weights(spec, ev, bt)
+                sig, w = spec_weights(spec, ev, bt, drift=False)
             except Exception as exc:
                 log.error("cannot compute targets for version %s: %s", version, exc)
                 p.event("execution_error", version=version, error=str(exc))
@@ -570,7 +571,11 @@ class ExecutionAgent(PipelineAgent):
                 continue
             for i in idxs:
                 scale = p.scale_at(dates[i])
-                targets[i] = (version, w[i] * scale, sig[i], uni[i], scale)
+                rebal_i = (
+                    bcfg.rebalance == "daily"
+                    or is_rebalance_bar(panel.dates[i - 1] if i > 0 else None, panel.dates[i], bcfg.rebalance)
+                )
+                targets[i] = (version, w[i] * scale, sig[i], uni[i], scale, rebal_i, bcfg.rebalance)
         # execution feedback first: fills for the previous orders, then reconcile against them
         ex = p.execution
         if ex is not None and (ex.pending() or ex.st["fills"]):
@@ -585,24 +590,46 @@ class ExecutionAgent(PipelineAgent):
         lim = p.cfg.limits
         vol = panel.fields.get("volume")
         held = self._last_sent(panel)
+        last_ver = paper.get("last_version")
+        last_scale = paper.get("last_scale")
         latest = None
         for i in new_idx:
             if i in failed:  # targets unknown: hold the book rather than guess
                 version, row, sig_i, uni_i, scale = p.version(), held.copy(), None, None, p.scale_at(dates[i])
+                rebal_i, rebal_mode = False, p.cfg.backtest.rebalance
             else:  # flat if no champion was in force
-                version, row, sig_i, uni_i, scale = targets.get(i, (p.version(), np.zeros(panel.N), None, None,
-                                                                   p.scale_at(dates[i])))
-            adv = None
-            if kill is None and lim.max_participation > 0 and vol is not None:
-                adv = trailing_adv(panel.close[: i + 1], vol[: i + 1], lim.adv_window)
-            sent, pre = apply_limits(row, held, lim, p.cfg.autopilot.capital, adv, kill)
-            paper["pending"][dates[i]] = {a: float(x) for a, x in zip(panel.assets, sent) if x != 0}
+                version, row, sig_i, uni_i, scale, rebal_i, rebal_mode = targets.get(
+                    i, (p.version(), np.zeros(panel.N), None, None, p.scale_at(dates[i]), True, p.cfg.backtest.rebalance)
+                )
+            forced = kill is not None or (last_ver is not None and version != last_ver) or (
+                last_scale is not None and abs(scale - float(last_scale)) > 1e-12
+            )
+            do_trade = rebal_i or forced
+            if do_trade:
+                adv = None
+                if kill is None and lim.max_participation > 0 and vol is not None:
+                    adv = trailing_adv(panel.close[: i + 1], vol[: i + 1], lim.adv_window)
+                sent, pre = apply_limits(row, held, lim, p.cfg.autopilot.capital, adv, kill)
+            else:
+                sent, pre = held.copy(), {"status": "ok", "binding": []}
+            if rebal_mode == "daily":
+                paper["pending"][dates[i]] = {a: float(x) for a, x in zip(panel.assets, sent) if x != 0}
+            else:
+                paper["pending"][dates[i]] = {
+                    "w": {a: float(x) for a, x in zip(panel.assets, sent) if x != 0},
+                    "rebalanced": bool(do_trade),
+                    "rebalance": rebal_mode,
+                }
             if i == panel.T - 1:
-                latest = (version, sent, sig_i, uni_i, scale, held.copy(), pre)
+                latest = (version, sent, sig_i, uni_i, scale, held.copy(), pre, do_trade)
             held = sent
+            if do_trade:
+                last_ver, last_scale = version, scale
         if new_idx:
             paper["last_signal_date"] = dates[new_idx[-1]]
             paper["last_sent"] = {a: float(x) for a, x in zip(panel.assets, held) if x != 0}
+            paper["last_version"] = last_ver
+            paper["last_scale"] = last_scale
         if kill and not p.state.get("kill"):
             p.event("kill_switch", action=kill["action"], reason=kill["reason"])
         elif not kill and p.state.get("kill"):
@@ -610,10 +637,10 @@ class ExecutionAgent(PipelineAgent):
         p.state["kill"] = kill
         realized = self._realize(panel, dates)
         orders = None
-        # write orders whenever there is something to hold, or the OMS still holds the last orders
+        # write orders whenever we traded and there is something to hold, or the OMS still holds the last orders
         # (catching up several days, the paper book can be flat already while the OMS is not)
-        if latest is not None and (latest[1].any() or latest[5].any() or self._oms_gross() > 0):
-            orders = self._write_orders(panel, latest)
+        if latest is not None and latest[7] and (latest[1].any() or latest[5].any() or self._oms_gross() > 0):
+            orders = self._write_orders(panel, latest[:7])
             if p.broker is not None:
                 p.broker.on_orders()  # simulated OMS: fills arrive for the next cycle
         rows = read_track_record(p.state_dir)
@@ -642,15 +669,28 @@ class ExecutionAgent(PipelineAgent):
             k = i + 1 + delay
             if k > panel.T - 1:
                 break
-            w = paper["pending"].pop(d)
-            if not w and not paper["last_weights"]:
+            entry = paper["pending"].pop(d)
+            if isinstance(entry, dict) and "rebalanced" in entry and "w" in entry:
+                w_target = entry["w"]
+                rebalanced = bool(entry["rebalanced"])
+                rebal_mode = entry.get("rebalance", p.cfg.backtest.rebalance)
+            else:
+                w_target = entry
+                rebalanced = True
+                rebal_mode = "daily"
+            prev = paper["last_weights"]
+            if rebalanced:
+                w = w_target
+                names = set(w) | set(prev)
+                turnover = sum(abs(w.get(a, 0.0) - prev.get(a, 0.0)) for a in names)
+            else:
+                w = prev
+                turnover = 0.0
+            if not w and not prev:
                 continue  # not invested and nothing to unwind: not a trading day for the book
             r = ret[k]
             gross = sum(x * (r[asset_idx[a]] if a in asset_idx and np.isfinite(r[asset_idx[a]]) else 0.0)
                         for a, x in w.items())
-            prev = paper["last_weights"]
-            names = set(w) | set(prev)
-            turnover = sum(abs(w.get(a, 0.0) - prev.get(a, 0.0)) for a in names)
             short = sum(-x for x in w.values() if x < 0)
             cost = turnover * cost_bps / 1e4 + short * borrow_per_bar(p.cfg.backtest)
             ch = p.champion_at(d)
@@ -660,7 +700,12 @@ class ExecutionAgent(PipelineAgent):
                 "n_long": sum(x > 0 for x in w.values()), "n_short": sum(x < 0 for x in w.values()),
                 "version": ch["version"] if ch else 0, "scale": p.scale_at(d),
             })
-            paper["last_weights"] = w
+            if rebal_mode != "daily" or not rebalanced:
+                w_vec = np.array([float(w.get(a, 0.0)) for a in panel.assets], dtype=np.float64)
+                drifted = drift_step(w_vec, r)
+                paper["last_weights"] = {a: float(x) for a, x in zip(panel.assets, drifted) if x != 0.0}
+            else:
+                paper["last_weights"] = w
         if out:
             path = p.state_dir / "track_record.csv"
             new = not path.exists()
@@ -691,7 +736,11 @@ class ExecutionAgent(PipelineAgent):
         last = paper.get("last_sent")
         if last is None:
             pend = paper["pending"]
-            last = pend[max(pend)] if pend else (paper["last_weights"] or {})
+            if pend:
+                top = pend[max(pend)]
+                last = top["w"] if isinstance(top, dict) and "rebalanced" in top and "w" in top else top
+            else:
+                last = paper["last_weights"] or {}
         return np.array([float(last.get(a, 0.0)) for a in panel.assets])
 
     def _write_orders(self, panel: MarketPanel, latest) -> dict:

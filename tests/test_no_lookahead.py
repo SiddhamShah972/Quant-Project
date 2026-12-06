@@ -74,3 +74,25 @@ def test_forward_returns_alignment():
     # position decided at close t, executed at close t+1, earns return of t+2
     np.testing.assert_array_equal(fwd[:-2], r[2:])
     assert np.isnan(fwd[-2:]).all()
+
+
+def test_weekly_rebalance_and_drifted_weights_have_no_lookahead(panels):
+    from alphaswarm.analytics.portfolio import PortfolioSpec, book_weights
+
+    p, q, t0 = panels
+    uni = build_universe(p, UniverseConfig(min_history=20))
+    ctx_p = EvalContext(universe=uni, groups=p.groups, min_assets=5)
+    ctx_q = EvalContext(universe=uni, groups=q.groups, min_assets=5)
+    cfg = BacktestConfig(delay=1, min_assets=5, rebalance="weekly")
+    spec = PortfolioSpec(["ts_delta(close, 5)"], [1.0], "equal", 2.0, long_only=True, top_fraction=0.3)
+    ev_p, ev_q = Evaluator(p.fields, ctx_p), Evaluator(q.fields, ctx_q)
+    bt_p = Backtester(p.forward_returns(1), uni, ctx_p, cfg, dates=p.dates)
+    bt_q = Backtester(q.forward_returns(1), uni, ctx_q, cfg, dates=q.dates)
+    # Target decisions up to t0 depend only on data up to t0
+    _, tgt_p = book_weights(ev_p, bt_p, spec, drift=False)
+    _, tgt_q = book_weights(ev_q, bt_q, spec, drift=False)
+    np.testing.assert_allclose(tgt_p[: t0 + 1], tgt_q[: t0 + 1], atol=1e-12)
+    # Drifted weights entering execution bar t + delay depend only on returns up to t + delay
+    _, held_p = book_weights(ev_p, bt_p, spec, drift=True)
+    _, held_q = book_weights(ev_q, bt_q, spec, drift=True)
+    np.testing.assert_allclose(held_p[: t0], held_q[: t0], atol=1e-12)

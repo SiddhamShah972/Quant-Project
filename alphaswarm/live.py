@@ -42,13 +42,13 @@ def build_stack(spec_d: dict, panel: MarketPanel):
     uni = build_universe(panel, ucfg)
     ectx = EvalContext(universe=uni, groups=panel.groups, min_assets=bcfg.min_assets)
     ev = Evaluator(panel.fields, ectx)
-    bt = Backtester(panel.forward_returns(bcfg.delay), uni, ectx, bcfg)
+    bt = Backtester(panel.forward_returns(bcfg.delay), uni, ectx, bcfg, dates=panel.dates)
     return spec, bcfg, uni, ev, bt
 
 
-def spec_weights(spec: PortfolioSpec, ev: Evaluator, bt: Backtester, overlay: bool = True):
-    """Combined signal and the book's target weights for every date (risk overlay included)."""
-    return book_weights(ev, bt, spec, overlay=overlay)
+def spec_weights(spec: PortfolioSpec, ev: Evaluator, bt: Backtester, overlay: bool = True, drift: bool = True):
+    """Combined signal and the book's target/held weights for every date (risk overlay included)."""
+    return book_weights(ev, bt, spec, overlay=overlay, drift=drift)
 
 
 def _stack(kb: KnowledgeBase, panel: MarketPanel):

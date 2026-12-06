@@ -17,8 +17,121 @@ from ..expr import kernels as _K
 from ..expr.ops import EvalContext, _uni, cs_rank, get_backend, grp_demean
 from .metrics import finite, max_drawdown, periods_per_year, rowwise_corr, sharpe
 
-__all__ = ["BacktestConfig", "SplitConfig", "Segments", "make_segments", "FactorRun", "Backtester", "smooth_weights",
-           "borrow_cost", "borrow_per_bar", "long_only_weights", "benchmark_run"]
+__all__ = [
+    "BacktestConfig",
+    "SplitConfig",
+    "Segments",
+    "make_segments",
+    "FactorRun",
+    "Backtester",
+    "smooth_weights",
+    "borrow_cost",
+    "borrow_per_bar",
+    "long_only_weights",
+    "benchmark_run",
+    "REBALANCE_HOLDING_DAYS",
+    "rebalance_holding_days",
+    "rebalance_mask",
+    "is_rebalance_bar",
+    "drift_step",
+    "drift_weights",
+]
+
+REBALANCE_HOLDING_DAYS: dict[str, int] = {"daily": 1, "weekly": 5, "monthly": 21}
+
+
+def rebalance_holding_days(rebalance: str) -> int:
+    """Typical holding period in trading sessions for a rebalance schedule."""
+    if rebalance not in REBALANCE_HOLDING_DAYS:
+        raise ValueError(f"unknown rebalance schedule {rebalance!r}; expected one of {sorted(REBALANCE_HOLDING_DAYS)}")
+    return REBALANCE_HOLDING_DAYS[rebalance]
+
+
+def rebalance_mask(dates: np.ndarray | None, rebalance: str) -> np.ndarray | None:
+    """Boolean mask of rebalance sessions, decided purely from calendar dates (never row positions).
+
+    Returns ``None`` for ``"daily"`` (every session rebalances). For ``"weekly"`` / ``"monthly"``,
+    marks the first trading session of each ISO calendar week (Mon-Sun) or calendar month.
+    """
+    if rebalance == "daily":
+        return None
+    if rebalance not in REBALANCE_HOLDING_DAYS:
+        raise ValueError(f"unknown rebalance schedule {rebalance!r}; expected one of {sorted(REBALANCE_HOLDING_DAYS)}")
+    if dates is None:
+        raise ValueError(f"dates are required for rebalance={rebalance!r}")
+    d = np.asarray(dates).astype("datetime64[D]")
+    T = d.shape[0]
+    mask = np.zeros(T, dtype=np.bool_)
+    if T == 0:
+        return mask
+    mask[0] = True
+    if T == 1:
+        return mask
+    if rebalance == "weekly":
+        # 1970-01-01 was a Thursday (weekday 3, Mon=0), so (days + 3) // 7 is the exact Mon-Sun week index.
+        period = (d.astype("int64") + 3) // 7
+    else:
+        period = d.astype("datetime64[M]").astype("int64")
+    mask[1:] = period[1:] != period[:-1]
+    return mask
+
+
+def is_rebalance_bar(prev_ts, cur_ts, rebalance: str) -> bool:
+    """Whether ``cur_ts`` opens a new rebalance period after ``prev_ts`` (date-only, row-independent)."""
+    if rebalance == "daily" or prev_ts is None:
+        return True
+    if rebalance not in REBALANCE_HOLDING_DAYS:
+        raise ValueError(f"unknown rebalance schedule {rebalance!r}; expected one of {sorted(REBALANCE_HOLDING_DAYS)}")
+    d0 = np.datetime64(prev_ts, "D")
+    d1 = np.datetime64(cur_ts, "D")
+    if rebalance == "weekly":
+        return int((d1.astype("int64") + 3) // 7) != int((d0.astype("int64") + 3) // 7)
+    return d1.astype("datetime64[M]") != d0.astype("datetime64[M]")
+
+
+def drift_step(w: np.ndarray, r: np.ndarray) -> np.ndarray:
+    """Advance held weights through one bar of stock returns with zero trades (hold shares, not weights)."""
+    w = np.asarray(w, dtype=np.float64)
+    rf = np.where(np.isfinite(r), np.asarray(r, dtype=np.float64), 0.0)
+    denom = 1.0 + float(np.dot(w, rf))
+    if denom <= 1e-6:
+        return np.zeros_like(w)
+    return w * (1.0 + rf) / denom
+
+
+def drift_weights(w: np.ndarray, fwd: np.ndarray, rebal: np.ndarray | None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Held weights, per-name traded notional, and daily turnover under share-holding between rebalances.
+
+    On rebalance days (``rebal[t]`` is True), the book trades from the drifted pre-trade weights to ``w[t]``.
+    On hold days (``rebal[t]`` is False), shares are held untouched: weights drift with each stock's return
+    ``w_{t+1} = w_t * (1 + r_t) / (1 + sum(w_t * r_t))`` and traded turnover is identically zero.
+    When ``rebal is None`` (``rebalance="daily"``), returns ``w`` and standard daily turnover unchanged.
+    """
+    w = np.asarray(w, dtype=np.float64)
+    if rebal is None:
+        prev = np.vstack([np.zeros((1, w.shape[1])), w[:-1]])
+        trades = np.abs(w - prev)
+        return w, trades, trades.sum(axis=1)
+    rb = np.ascontiguousarray(rebal, dtype=np.bool_)
+    fw = np.ascontiguousarray(fwd, dtype=np.float64)
+    if get_backend() == "numba":
+        return _K.drift_weights(np.ascontiguousarray(w, dtype=np.float64), fw, rb)
+    T, N = w.shape
+    held = np.empty((T, N), dtype=np.float64)
+    trades = np.zeros((T, N), dtype=np.float64)
+    turnover = np.zeros(T, dtype=np.float64)
+    pre = np.zeros(N, dtype=np.float64)
+    for t in range(T):
+        if rb[t]:
+            cur = w[t]
+            d = np.abs(cur - pre)
+            held[t] = cur
+            trades[t] = d
+            turnover[t] = float(d.sum())
+        else:
+            held[t] = pre
+        pre = drift_step(held[t], fw[t])
+    return held, trades, turnover
 
 
 @dataclass
@@ -31,6 +144,7 @@ class BacktestConfig:
     impact_coef: float = 0.1  # square-root market impact coefficient (capacity analysis; aum > 0)
     aum: float = 0.0  # capital: if > 0, portfolio backtests also charge market impact at this size
     borrow_bps: float = 0.0  # annual stock-borrow fee on short notional, charged for every bar a short is held
+    rebalance: str = "daily"  # "daily" | "weekly" | "monthly" (first session of each calendar week/month)
 
 
 def borrow_per_bar(cfg: BacktestConfig) -> float:
@@ -74,10 +188,10 @@ class Segments:
         return {"train": rng(self.train), "validation": rng(self.validation), "test": rng(self.test)}
 
 
-def make_segments(T: int, cfg: SplitConfig, delay: int = 1) -> Segments:
+def make_segments(T: int, cfg: SplitConfig, delay: int = 1, rebalance: str = "daily") -> Segments:
     if not (0 < cfg.train < 1 and 0 < cfg.validation < 1 and cfg.train + cfg.validation < 1):
         raise ValueError("split fractions must be in (0, 1) and leave room for a test segment")
-    gap = max(cfg.embargo, delay + 1)
+    gap = max(cfg.embargo, delay + rebalance_holding_days(rebalance))
     a = int(T * cfg.train)
     b = int(T * (cfg.train + cfg.validation))
     seg = Segments(train=slice(0, a), validation=slice(a + gap, b), test=slice(b + gap, T))
@@ -127,13 +241,21 @@ class FactorRun:
 class Backtester:
     """Re-usable backtest engine bound to one panel (precomputes return ranks)."""
 
-    def __init__(self, fwd: np.ndarray, universe: np.ndarray, ctx: EvalContext, cfg: BacktestConfig):
+    def __init__(self, fwd: np.ndarray, universe: np.ndarray, ctx: EvalContext, cfg: BacktestConfig,
+                 dates: np.ndarray | None = None):
         self.cfg = cfg
         self.ctx = ctx
         self.universe = universe
+        self.dates = dates
+        self._rebal = rebalance_mask(dates, cfg.rebalance)
+        self._raw_fwd = np.asarray(fwd, dtype=np.float64)
         self.fwd = np.where(universe, fwd, np.nan)
         self.fwd_rank = cs_rank(ctx, self.fwd)
         self._live_rows = np.isfinite(self.fwd).sum(axis=1) >= cfg.min_assets
+
+    @property
+    def rebal_mask(self) -> np.ndarray | None:
+        return self._rebal
 
     def _kernel(self, signal: np.ndarray):
         u, has = _uni(self.ctx, signal.shape)
@@ -143,12 +265,16 @@ class Backtester:
         return _K.backtest_core(np.ascontiguousarray(signal, dtype=np.float64), u, has, cols, ng, sector,
                                 self.fwd, self.fwd_rank, int(self.cfg.min_assets))
 
-    def weights(self, signal: np.ndarray):
-        """Dollar-neutral, gross-1 target weights for every date (and the signal ranks when available)."""
+    def weights(self, signal: np.ndarray, apply_rebalance: bool = True):
+        """Dollar-neutral, gross-1 weights (drifted across hold days when ``apply_rebalance`` is True)."""
         if get_backend() == "numba":
-            return self._kernel(signal)[0], None
-        r = cs_rank(self.ctx, signal)  # universe-restricted, centred ranks
-        return self._weights_from_rank(r), r
+            w, r = self._kernel(signal)[0], None
+        else:
+            r = cs_rank(self.ctx, signal)  # universe-restricted, centred ranks
+            w = self._weights_from_rank(r)
+        if apply_rebalance and self._rebal is not None:
+            w, _, _ = drift_weights(w, self._raw_fwd, self._rebal)
+        return w, r
 
     def _weights_from_rank(self, r: np.ndarray) -> np.ndarray:
         if self.cfg.neutralize == "sector" and self.ctx.groups is not None:
@@ -165,8 +291,9 @@ class Backtester:
         w[(n[:, 0] < self.cfg.min_assets)] = 0.0
         return w
 
-    def run(self, signal: np.ndarray, weights: np.ndarray | None = None) -> FactorRun:
-        if weights is None and get_backend() == "numba":
+    def run(self, signal: np.ndarray, weights: np.ndarray | None = None,
+            apply_rebalance: bool = True) -> FactorRun:
+        if weights is None and self._rebal is None and get_backend() == "numba":
             _, pnl, turnover, ic, cov, active = self._kernel(signal)
             ok = active & self._live_rows
             # factor books are dollar-neutral with gross 1: the short side is exactly 0.5 when active
@@ -174,16 +301,32 @@ class Backtester:
             nan = np.nan
             return FactorRun(pnl_gross=np.where(ok, pnl, nan), cost=np.where(ok, cost, nan),
                              turnover=np.where(ok, turnover, nan), ic=np.where(ok, ic, nan), coverage=cov)
+        if weights is None and self._rebal is not None and get_backend() == "numba":
+            w_raw, _, _, ic, cov, _ = self._kernel(signal)
+            w, _, turnover = drift_weights(w_raw, self._raw_fwd, self._rebal)
+            active = np.abs(w).sum(axis=1) > 0
+            fz = np.where(np.isfinite(self._raw_fwd), self._raw_fwd, 0.0)
+            pnl = (w * fz).sum(axis=1)
+            cost = turnover * self.cfg.cost_bps / 1e4 + borrow_cost(w, self.cfg)
+            ok = active & self._live_rows
+            nan = np.nan
+            return FactorRun(pnl_gross=np.where(ok, pnl, nan), cost=np.where(ok, cost, nan),
+                             turnover=np.where(ok, turnover, nan), ic=np.where(ok, ic, nan), coverage=cov)
         if weights is None:
-            w, r = self.weights(signal)
+            w, r = self.weights(signal, apply_rebalance=False)
         else:
             w = weights
             r = cs_rank(self.ctx, signal) if signal is not None else None
+        if apply_rebalance and self._rebal is not None:
+            w, _, turnover = drift_weights(w, self._raw_fwd, self._rebal)
+            fz = np.where(np.isfinite(self._raw_fwd), self._raw_fwd, 0.0)
+        else:
+            prev = np.vstack([np.zeros((1, w.shape[1])), w[:-1]])
+            turnover = np.abs(w - prev).sum(axis=1)
+            fwd_src = self._raw_fwd if self._rebal is not None else self.fwd
+            fz = np.where(np.isfinite(fwd_src), fwd_src, 0.0)
         active = np.abs(w).sum(axis=1) > 0
-        fz = np.where(np.isfinite(self.fwd), self.fwd, 0.0)
         pnl = (w * fz).sum(axis=1)
-        prev = np.vstack([np.zeros((1, w.shape[1])), w[:-1]])
-        turnover = np.abs(w - prev).sum(axis=1)
         cost = turnover * self.cfg.cost_bps / 1e4 + borrow_cost(w, self.cfg)
         ok = active & self._live_rows
         pnl = np.where(ok, pnl, np.nan)
@@ -241,22 +384,29 @@ def long_only_weights(w: np.ndarray, top_fraction: float = 0.3) -> np.ndarray:
     return out.reshape(w.shape)
 
 
-def smooth_weights(w: np.ndarray, halflife: float) -> np.ndarray:
-    """Exponentially smooth target weights to cut turnover; keeps gross = 1."""
+def smooth_weights(w: np.ndarray, halflife: float, rebal: np.ndarray | None = None) -> np.ndarray:
+    """Exponentially smooth target weights to cut turnover; keeps gross = 1.
+
+    When ``rebal`` is provided, updates occur only on rebalance dates so hold days never trigger trades.
+    """
     if not halflife or halflife <= 0:
         return w
     a = 1.0 - 0.5 ** (1.0 / halflife)
     if get_backend() == "numba":
-        return _K.smooth_weights(np.ascontiguousarray(w, dtype=np.float64), float(a))
+        wa = np.ascontiguousarray(w, dtype=np.float64)
+        if rebal is None:
+            return _K.smooth_weights(wa, float(a))
+        return _K.smooth_weights_rebal(wa, float(a), np.ascontiguousarray(rebal, dtype=np.bool_))
     out = np.empty_like(w)
     cur = np.zeros(w.shape[1])
     for t in range(w.shape[0]):
-        if np.abs(w[t]).sum() == 0:
-            cur = np.zeros(w.shape[1])
-        else:
-            cur = (1 - a) * cur + a * w[t]
-            g = np.abs(cur).sum()
-            if g > 0:
-                cur = cur / g
+        if rebal is None or rebal[t]:
+            if np.abs(w[t]).sum() == 0:
+                cur = np.zeros(w.shape[1])
+            else:
+                cur = (1 - a) * cur + a * w[t]
+                g = np.abs(cur).sum()
+                if g > 0:
+                    cur = cur / g
         out[t] = cur
     return out

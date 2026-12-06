@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .analytics.backtest import BacktestConfig, SplitConfig
+from .analytics.backtest import BacktestConfig, REBALANCE_HOLDING_DAYS, SplitConfig, rebalance_holding_days
 from .data.panel import UniverseConfig
 from .data.synthetic import SyntheticConfig
 
@@ -305,6 +305,16 @@ def _problems(c: "RunConfig") -> list[str]:
     at_least(b.min_assets, "backtest.min_assets", 2)
     at_least(b.bars_per_year, "backtest.bars_per_year", 1)
     one_of(b.neutralize, "backtest.neutralize", {"none", "market", "sector"})
+    one_of(b.rebalance, "backtest.rebalance", set(REBALANCE_HOLDING_DAYS))
+    at_least(c.split.embargo, "split.embargo", 0)
+    if b.rebalance in REBALANCE_HOLDING_DAYS and isinstance(b.delay, (int, float)) and not isinstance(b.delay, bool):
+        hold = rebalance_holding_days(b.rebalance)
+        need(
+            isinstance(c.split.embargo, (int, float)) and not isinstance(c.split.embargo, bool)
+            and c.split.embargo >= b.delay + hold,
+            f"split.embargo = {c.split.embargo!r}: must be >= backtest.delay ({b.delay}) + holding period "
+            f"({hold} sessions for rebalance={b.rebalance!r})",
+        )
     u = c.universe
     for name in ("min_price", "min_dollar_volume", "top_n", "min_history"):
         at_least(getattr(u, name), f"universe.{name}", 0)

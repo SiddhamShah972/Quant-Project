@@ -36,7 +36,7 @@ import numpy as np
 from . import fsutil
 from .alerts import Alerter
 from .agents.operations import _AUDITED_ORDER_KEYS, TRACK_FIELDS, decide_deployment, format_track_row, live_stats, prune_or_keep, read_track_record
-from .analytics.backtest import BacktestConfig, borrow_cost, long_only_weights
+from .analytics.backtest import BacktestConfig, borrow_cost, drift_step, is_rebalance_bar, long_only_weights
 from .analytics.metrics import set_periods_per_year
 from .analytics.portfolio import PortfolioSpec
 from .analytics.risk import estimate_model, overlay_row, risk_enabled
@@ -223,12 +223,20 @@ class StreamingScorer:
         # gets exactly the batch universe (top-N and liquidity filters included)
         self.window = max(self.lookback + 2, 3) + self.ucfg.adv_window
         self.sector = self.bcfg.neutralize == "sector" and history.groups is not None
+        self.rebalance = self.bcfg.rebalance
         self.alpha = 1.0 - 0.5 ** (1.0 / self.spec.halflife) if self.spec.halflife > 0 else None
         self.cur: np.ndarray | None = None
+        self.last_target: np.ndarray | None = None
         self.groups = history.groups
         self.risk = self.spec.risk_config()
         self.model = None
         self.model_at = None  # the risk model reads returns from history directly: no wider factor window
+
+    def is_rebalance(self, history: GrowingPanel) -> bool:
+        """Whether the latest bar in ``history`` opens a new rebalance period (date-only)."""
+        if self.rebalance == "daily" or history.T <= 1:
+            return True
+        return is_rebalance_bar(history.dates[history.T - 2], history.dates[history.T - 1], self.rebalance)
 
     @property
     def bars_needed(self) -> int:
@@ -239,23 +247,28 @@ class StreamingScorer:
         return need
 
     def warm(self, history: GrowingPanel) -> None:
-        """Initialise the turnover-smoothing state exactly as a full-history backtest would."""
-        if self.alpha is None:
+        """Initialise the turnover-smoothing and rebalance state exactly as a full-history backtest would."""
+        if self.alpha is None and self.rebalance == "daily":
             return
         panel = history.to_panel()
         spec, _, _, ev, bt = build_stack(self.spec_d, panel)
-        _, w = spec_weights(spec, ev, bt, overlay=False)  # smoothing state is pre-overlay
-        self.cur = w[-1].copy()
+        if self.alpha is not None:
+            _, w = spec_weights(spec, ev, bt, overlay=False, drift=False)  # smoothing state is pre-overlay
+            self.cur = w[-1].copy()
+        if self.rebalance != "daily":
+            _, w_tgt = spec_weights(spec, ev, bt, overlay=True, drift=False)
+            self.last_target = w_tgt[-1].copy()
 
     def prime(self, history: GrowingPanel) -> None:
         """Dry-run one score so the first live bar pays no first-call costs (kernels, caches); state is restored."""
         cur = None if self.cur is None else self.cur.copy()
+        last_target = None if self.last_target is None else self.last_target.copy()
         model, model_at = self.model, self.model_at
         try:
             self.score(history)
         except Exception:  # priming is an optimisation only; a real error shows up on the live bar
             log.debug("scorer priming failed", exc_info=True)
-        self.cur, self.model, self.model_at = cur, model, model_at
+        self.cur, self.last_target, self.model, self.model_at = cur, last_target, model, model_at
 
     def _combine_last(self, ev: TailEvaluator, uni_last: np.ndarray) -> np.ndarray:
         """Same as :func:`combine` for the latest bar: weighted mean of clipped cross-sectional z-scores."""
@@ -289,6 +302,10 @@ class StreamingScorer:
         return overlay_row(w, self.model, rc, long_only=self.spec.long_only)
 
     def score(self, history: GrowingPanel) -> tuple[np.ndarray, np.ndarray]:
+        if self.rebalance != "daily" and not self.is_rebalance(history):
+            n = len(history.assets)
+            w = self.last_target.copy() if self.last_target is not None else np.zeros(n)
+            return w, np.full(n, np.nan)
         win = history.window(self.window)
         close = win["close"]
         prior = history.total_counts - np.isfinite(close).sum(axis=0)
@@ -299,7 +316,9 @@ class StreamingScorer:
         if self.spec.long_only:
             target = long_only_weights(target, self.spec.top_fraction)
         if self.alpha is None:
-            return self._overlay(target, history), sig
+            out = self._overlay(target, history)
+            self.last_target = out.copy()
+            return out, sig
         if self.cur is None:
             self.cur = np.zeros_like(target)
         if np.abs(target).sum() == 0:
@@ -308,7 +327,9 @@ class StreamingScorer:
             cur = (1 - self.alpha) * self.cur + self.alpha * target
             g = np.abs(cur).sum()
             self.cur = cur / g if g > 0 else cur
-        return self._overlay(self.cur.copy(), history), sig
+        out = self._overlay(self.cur.copy(), history)
+        self.last_target = out.copy()
+        return out, sig
 
 
 # =============================================================================
@@ -475,6 +496,7 @@ class RealtimeEngine:
             self._track_fh = None
             self._kb_dirty = False
             self.bar_log: deque = deque(maxlen=200)
+            self.last_realized_weights: np.ndarray | None = None
             # execution feedback: fills from the OMS (or the simulated broker), reconciliation, measured costs
             self.execution = ExecutionTracker(self.state_dir, cfg.execution, cfg.autopilot.capital,
                                               cfg.backtest.cost_bps, audit=self.audit, on_event=self._event)
@@ -571,15 +593,25 @@ class RealtimeEngine:
         self.state["last_ts"] = str(ts)
 
         realized = self._realize()
-        target = self._decide()
-        w, pre = self._pretrade(target)
-        try:
-            orders = self._orders(w, pre)
-        except OSError as exc:  # e.g. the OMS holding the order file open on Windows: retried next bar
-            log.error("could not write orders: %s", exc)
-            self._event("orders_failed", error=f"{type(exc).__name__}: {exc}")
+        rebal_due = True if self.scorer is None else self.scorer.is_rebalance(self.hist)
+        cur_scale = float(self.state["risk"]["scale"])
+        last_scale = self.state["paper"].get("last_scale")
+        scale_changed = last_scale is not None and abs(cur_scale - float(last_scale)) > 1e-12
+        kill = kill_status(self.state_dir)
+        pt_kill = (self.state.get("pretrade") or {}).get("kill")
+        if rebal_due or kill is not None or pt_kill is not None or scale_changed:
+            target = self._decide()
+            w, pre = self._pretrade(target)
+            try:
+                orders = self._orders(w, pre)
+            except OSError as exc:  # e.g. the OMS holding the order file open on Windows: retried next bar
+                log.error("could not write orders: %s", exc)
+                self._event("orders_failed", error=f"{type(exc).__name__}: {exc}")
+                orders = None
+        else:
+            pre = {"status": "ok", "binding": []}
             orders = None
-        self._book_sent()
+        self._book_sent(rebalanced=orders is not None)
         decision_ms = 1000 * (time.perf_counter() - t0)
         self.latency.append(decision_ms)
 
@@ -642,10 +674,21 @@ class RealtimeEngine:
         pt["halted_bars"] = pt.get("halted_bars", 0) + bool(kill)
         return w, rep
 
-    def _book_sent(self) -> None:
-        """The paper book holds what was sent (orders skipped by the trade filter leave it unchanged)."""
-        self.state["paper"]["pending"][str(self.hist.last_ts)] = {
-            "w": self._held().tolist(), "version": self.version(), "scale": float(self.state["risk"]["scale"])}
+    def _active_rebalance(self) -> str:
+        return self.scorer.rebalance if self.scorer is not None else self.cfg.backtest.rebalance
+
+    def _book_sent(self, rebalanced: bool = True) -> None:
+        """Record the bar's trade decision for later P&L booking (hold bars drift shares with zero trades)."""
+        paper = self.state["paper"]
+        cur_scale = float(self.state["risk"]["scale"])
+        if rebalanced:
+            paper["last_scale"] = cur_scale
+        paper["pending"][str(self.hist.last_ts)] = {
+            "w": self._held().tolist(),
+            "rebalanced": bool(rebalanced),
+            "version": self.version(),
+            "scale": cur_scale,
+        }
 
     def _execution_feedback(self, bars: int) -> None:
         """Fills in, reconciliation, measured costs (housekeeping: after the orders are out)."""
@@ -674,21 +717,31 @@ class RealtimeEngine:
         entry = paper["pending"].pop(key, None)
         if entry is None:
             return 0
-        w = np.asarray(entry["w"])
-        prev = np.asarray(paper["last_weights"]) if paper["last_weights"] is not None else np.zeros_like(w)
+        rebalanced = bool(entry.get("rebalanced", True))
+        prev = (np.asarray(paper["last_weights"], dtype=np.float64)
+                if paper["last_weights"] is not None else np.zeros(len(self.hist.assets)))
+        if rebalanced:
+            w = np.asarray(entry["w"], dtype=np.float64)
+            turnover = float(np.abs(w - prev).sum())
+        else:
+            w = prev
+            turnover = 0.0
         if not w.any() and not prev.any():
             return 0
         r = self.hist.fields["returns"][self.hist.T - 1]
         gross = float(np.nansum(w * np.where(np.isfinite(r), r, 0.0)))
-        turnover = float(np.abs(w - prev).sum())
         # trading costs on the change, borrow on the short side held over the bar
         cost = turnover * self.cfg.backtest.cost_bps / 1e4 + float(borrow_cost(w, self.cfg.backtest)[0])
         net = gross - cost
+        self.last_realized_weights = w.copy()
         self._write_track({"signal_date": key, "realized_date": str(self.hist.last_ts), "gross": gross, "cost": cost,
                            "net": net, "turnover": turnover, "exposure": float(np.abs(w).sum()),
                            "n_long": int((w > 0).sum()), "n_short": int((w < 0).sum()),
                            "version": entry["version"], "scale": entry["scale"]})
-        paper["last_weights"] = entry["w"]
+        if self._active_rebalance() != "daily" or not rebalanced:
+            paper["last_weights"] = drift_step(w, r).tolist()
+        else:
+            paper["last_weights"] = w.tolist()
         eq = self.state.setdefault("equity", {"value": 1.0, "peak": 1.0})
         eq["value"] *= 1.0 + net
         eq["peak"] = max(eq["peak"], eq["value"])
@@ -711,7 +764,10 @@ class RealtimeEngine:
     def _orders(self, w: np.ndarray, pre: dict | None = None) -> dict | None:
         paper = self.state["paper"]
         last = np.asarray(paper["last_orders"]) if paper["last_orders"] is not None else None
-        turnover = float(np.abs(w - last).sum()) if last is not None else float(np.abs(w).sum())
+        ref = last
+        if self._active_rebalance() != "daily" and paper.get("last_weights") is not None:
+            ref = np.asarray(paper["last_weights"], dtype=np.float64)
+        turnover = float(np.abs(w - ref).sum()) if ref is not None else float(np.abs(w).sum())
         if last is not None and turnover <= self.cfg.realtime.rebalance_threshold:
             return None
         if not w.any() and (last is None or not last.any()):

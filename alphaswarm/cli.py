@@ -33,6 +33,8 @@ def _load_cfg(args) -> RunConfig:
         cfg.llm.enabled = True
     if getattr(args, "cost_bps", None) is not None:
         cfg.backtest.cost_bps = args.cost_bps
+    if getattr(args, "rebalance", None) is not None:
+        cfg.backtest.rebalance = args.rebalance
     if getattr(args, "long_only", False):
         cfg.portfolio.long_only = True
     ap = cfg.autopilot
@@ -156,7 +158,7 @@ def cmd_evaluate(args) -> int:
     cfg = _load_cfg(args)
     panel = load_panel(cfg.data)
     _, _, ev, bt = _eval_stack(panel, cfg, cfg.cache_mb * 2**20)
-    seg = make_segments(panel.T, cfg.split, cfg.backtest.delay)
+    seg = make_segments(panel.T, cfg.split, cfg.backtest.delay, cfg.backtest.rebalance)
     for expr in args.expr:
         run = bt.run(factor_signal(ev, expr))
         print(expr)
@@ -675,6 +677,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rounds", type=int)
     p.add_argument("--seed", type=int)
     p.add_argument("--cost-bps", type=float)
+    p.add_argument("--rebalance", choices=["daily", "weekly", "monthly"],
+                   help="rebalance schedule: daily, weekly (first session of each week) or monthly")
     p.add_argument("--llm", action="store_true", help="enable the Claude research agent")
     p.add_argument("--no-holdout", action="store_true", help="skip the one-time test-set evaluation")
     p.add_argument("--quiet", action="store_true")
@@ -703,6 +707,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("evaluate", help="backtest expressions directly")
     data_args(p)
+    p.add_argument("--rebalance", choices=["daily", "weekly", "monthly"],
+                   help="rebalance schedule: daily, weekly or monthly")
     p.add_argument("expr", nargs="+")
     p.add_argument("--all-segments", action="store_true")
     p.set_defaults(fn=cmd_evaluate)

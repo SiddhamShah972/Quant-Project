@@ -77,24 +77,26 @@ def test_cross_sectional_kernels(data, with_universe):
 
 
 @pytest.mark.parametrize("neutralize", ["sector", "market"])
-def test_fused_backtest_matches_reference(neutralize):
+@pytest.mark.parametrize("rebalance", ["daily", "weekly", "monthly"])
+def test_fused_backtest_matches_reference(neutralize, rebalance):
     p = generate_market(SyntheticConfig(n_assets=80, n_days=400, seed=3))
     uni = build_universe(p, UniverseConfig(min_history=20))
     ctx = EvalContext(universe=uni, groups=p.groups, min_assets=10)
-    cfg = BacktestConfig(neutralize=neutralize, min_assets=10)
+    cfg = BacktestConfig(neutralize=neutralize, min_assets=10, rebalance=rebalance)
     sig = ops.ts_delta(ctx, p.fields["close"], 5)
     sig_ties = np.round(sig)
     for s in (sig, sig_ties):
         with backend("numpy"):
-            bt = Backtester(p.forward_returns(1), uni, ctx, cfg)
+            bt = Backtester(p.forward_returns(1), uni, ctx, cfg, dates=p.dates)
             ra, wa = bt.run(s), bt.weights(s)[0]
+            rebal = bt.rebal_mask
         with backend("numba"):
-            bt = Backtester(p.forward_returns(1), uni, ctx, cfg)
+            bt = Backtester(p.forward_returns(1), uni, ctx, cfg, dates=p.dates)
             rb, wb = bt.run(s), bt.weights(s)[0]
         for f in ("pnl_gross", "cost", "turnover", "ic", "coverage"):
             same(getattr(ra, f)[:, None], getattr(rb, f)[:, None], 1e-10)
         same(wa, wb, 1e-12)
-        same(*both(smooth_weights, wa, 3.0), 1e-12)
+        same(*both(smooth_weights, wa, 3.0, rebal), 1e-12)
 
 
 def test_random_expressions_agree_across_backends():

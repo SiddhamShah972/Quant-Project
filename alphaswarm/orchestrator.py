@@ -25,9 +25,9 @@ from .agents.meta import MetaAgent
 from .agents.portfolio import PortfolioAgent
 from .agents.researcher import ResearchAgent
 from .analytics.attribution import attribute, capacity_curve, ic_decay, style_returns
-from .analytics.backtest import Backtester, FactorRun, benchmark_run, borrow_cost, make_segments
+from .analytics.backtest import Backtester, FactorRun, benchmark_run, borrow_cost, drift_weights, make_segments
 from .analytics.metrics import rowwise_corr, set_periods_per_year
-from .analytics.portfolio import PortfolioSpec, factor_signal, portfolio_run
+from .analytics.portfolio import PortfolioSpec, book_weights, factor_signal, portfolio_run
 from .bus import MessageBus, Topics
 from .config import DataConfig, RunConfig
 from .data.loaders import load_table, load_yfinance
@@ -71,7 +71,7 @@ def _eval_stack(panel: MarketPanel, cfg: RunConfig, cache_bytes: int):
     uni = build_universe(panel, cfg.universe)
     ectx = EvalContext(universe=uni, groups=panel.groups, min_assets=cfg.backtest.min_assets)
     ev = Evaluator(panel.fields, ectx, cache_bytes=cache_bytes)
-    bt = Backtester(panel.forward_returns(cfg.backtest.delay), uni, ectx, cfg.backtest)
+    bt = Backtester(panel.forward_returns(cfg.backtest.delay), uni, ectx, cfg.backtest, dates=panel.dates)
     return uni, ectx, ev, bt
 
 
@@ -100,7 +100,7 @@ class Swarm:
             log.info("data differs from the previous run in %s: library will be re-validated", self.state_dir)
         self.kb.meta["fingerprint"] = fp
 
-        self.segments = make_segments(self.full_panel.T, cfg.split, cfg.backtest.delay)
+        self.segments = make_segments(self.full_panel.T, cfg.split, cfg.backtest.delay, cfg.backtest.rebalance)
         search = self.full_panel.slice(0, self.segments.search_end)
         cache = cfg.cache_mb * 2**20
         uni, ectx, ev, bt = _eval_stack(search, cfg, cache // 4)
@@ -109,7 +109,8 @@ class Swarm:
         screen = search.slice(0, screen_end)
         s_ctx = EvalContext(universe=uni[:screen_end], groups=search.groups, min_assets=cfg.backtest.min_assets)
         s_ev = Evaluator(screen.fields, s_ctx, cache_bytes=cache - cache // 4)
-        s_bt = Backtester(screen.forward_returns(cfg.backtest.delay), uni[:screen_end], s_ctx, cfg.backtest)
+        s_bt = Backtester(screen.forward_returns(cfg.backtest.delay), uni[:screen_end], s_ctx, cfg.backtest,
+                          dates=screen.dates)
         if uni[self.segments.train].sum(axis=1).mean() < cfg.backtest.min_assets:
             raise ValueError(
                 "fewer tradable names per day than backtest.min_assets: relax the universe filters or add assets"
@@ -202,6 +203,9 @@ class Swarm:
         """Move hypothesis screening to the GPU only if it is available, correct and faster."""
         cc = self.cfg.compute
         if cc.gpu == "off":
+            return s_ev, s_bt
+        if self.cfg.backtest.rebalance != "daily":
+            self.compute["gpu_reason"] = f"CPU kernels used for {self.cfg.backtest.rebalance} rebalancing"
             return s_ev, s_bt
         from .expr import gpu
 
@@ -344,13 +348,17 @@ class Swarm:
         if self.final_spec is not None:
             run, w = portfolio_run(ev, bt, self.final_spec)
             b = self.cfg.backtest
+            trades = None
+            if bt.rebal_mask is not None:
+                _, w_tgt = book_weights(ev, bt, self.final_spec, drift=False)
+                _, trades, _ = drift_weights(w_tgt, bt._raw_fwd, bt.rebal_mask)
             out["portfolio"] = {
                 "spec": self.final_spec.to_dict(),
                 **{name: {k: run.stats(getattr(seg, name))[k] for k in keys} for name in ("train", "validation", "test")},
                 "styles_test": attribute(run.pnl_net, styles, seg.test),
                 "styles_insample": attribute(run.pnl_net, styles, insample),
                 "capacity": capacity_curve(ev, w, run.pnl_gross, seg.test, b.cost_bps, b.impact_coef,
-                                           borrow=borrow_cost(w, b)),
+                                           borrow=borrow_cost(w, b), trades=trades),
                 "equity": {
                     "dates": [str(d) for d in full.dates],
                     "net": [None if not np.isfinite(x) else float(x) for x in run.pnl_net],
