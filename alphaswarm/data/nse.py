@@ -503,9 +503,28 @@ _MKT_COLS = (
 )
 _MTO_DATE_NUM = re.compile(r"10,MTO,(\d{2})(\d{2})(\d{4})")
 _MTO_DATE_TXT = re.compile(r"TRADE\s+DATE\s*<\s*(\d{1,2}-[A-Z]{3}-\d{4})\s*>", re.I)
-_PART_DATE_MDY = re.compile(r"\b([A-Z]{3})\s+(\d{1,2})\s*,\s*(\d{4})\b", re.I)
-_DATE_DMY_TXT = re.compile(r"\b(\d{1,2}-[A-Z]{3}-\d{4})\b", re.I)
+_PART_DATE_MDY = re.compile(r"\b([A-Za-z]{3,9})\s+(\d{1,2})\s*,\s*(\d{4})\b")
+_DATE_DMY_TXT = re.compile(r"\b(\d{1,2})-([A-Za-z]{3,9})-(\d{4})\b")
 _DATE_ISO_TXT = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+_BAN_NIL_RE = re.compile(r":\s*NIL\b", re.I)
+_MONTH_NUM = {
+    "JAN": 1, "JANUARY": 1, "FEB": 2, "FEBRUARY": 2, "MAR": 3, "MARCH": 3,
+    "APR": 4, "APRIL": 4, "MAY": 5, "JUN": 6, "JUNE": 6,
+    "JUL": 7, "JULY": 7, "AUG": 8, "AUGUST": 8, "SEP": 9, "SEPTEMBER": 9,
+    "OCT": 10, "OCTOBER": 10, "NOV": 11, "NOVEMBER": 11, "DEC": 12, "DECEMBER": 12,
+}
+
+
+def _parse_month_date(year_s: str, month_s: str, day_s: str):
+    import pandas as pd
+
+    mon = _MONTH_NUM.get(month_s.upper())
+    if mon is None:
+        return None
+    try:
+        return pd.Timestamp(dt.date(int(year_s), mon, int(day_s)))
+    except ValueError:
+        return None
 
 
 def _safe_ratio(bull: float, bear: float) -> float:
@@ -611,9 +630,12 @@ def read_fo_bhavcopy(path: str | Path):
         if not fut.empty:
             fut_parts.append(fut.groupby(["date", "ticker"], as_index=False)["oi"].sum()
                              .rename(columns={"oi": "fo_fut_shares"}))
-        opt = base[(base["inst"] == opt_tag) & base["opt"].isin(["CE", "PE"])]
+        # NSE transitioned single-stock options from American (CA/PA) to European (CE/PE) across late 2010;
+        # count both styles when summing call and put open interest for fo_pcr.
+        opt = base[(base["inst"] == opt_tag) & base["opt"].isin(["CE", "PE", "CA", "PA"])].copy()
         if not opt.empty:
-            piv = opt.groupby(["date", "ticker", "opt"])["oi"].sum().unstack(fill_value=0.0)
+            opt["side"] = np.where(opt["opt"].isin(["PE", "PA"]), "PE", "CE")
+            piv = opt.groupby(["date", "ticker", "side"])["oi"].sum().unstack(fill_value=0.0)
             ce = piv["CE"] if "CE" in piv.columns else pd.Series(0.0, index=piv.index)
             pe = piv["PE"] if "PE" in piv.columns else pd.Series(0.0, index=piv.index)
             pcr = pd.Series(np.where(ce > 0, pe / ce, np.nan), index=piv.index, name="fo_pcr").reset_index()
@@ -657,17 +679,18 @@ def read_participant_oi(path: str | Path):
         raise BhavcopyError(f"{p.name}: larger than {MAX_FILE_MB} MB")
     text = p.read_text(encoding="utf-8", errors="replace")
     lines = [ln for ln in text.splitlines() if ln.strip()]
-    if len(lines) < 3 or "CLIENT TYPE" not in text[:2000].upper():
+    head_up = text[:2000].upper()
+    if len(lines) < 3 or ("CLIENT TYPE" not in head_up and "CLIENT_TYPE" not in head_up):
         raise BhavcopyError(f"{p.name}: not a recognised NSE participant-wise OI file")
     title = lines[0]
     day = None
     m = _PART_DATE_MDY.search(title)
     if m:
-        day = pd.to_datetime(f"{m.group(1)} {int(m.group(2)):02d} {m.group(3)}", format="%b %d %Y", errors="coerce")
+        day = _parse_month_date(m.group(3), m.group(1), m.group(2))
     if day is None or pd.isna(day):
         m2 = _DATE_DMY_TXT.search(title)
         if m2:
-            day = pd.to_datetime(m2.group(1), format="%d-%b-%Y", errors="coerce")
+            day = _parse_month_date(m2.group(3), m2.group(2), m2.group(1))
     if day is None or pd.isna(day):
         m3 = _DATE_ISO_TXT.search(title)
         if m3:
@@ -676,7 +699,7 @@ def read_participant_oi(path: str | Path):
         raise BhavcopyError(f"{p.name}: could not parse date from title {title!r}")
 
     df = pd.read_csv(io.StringIO("\n".join(lines[1:])), dtype=str)
-    df.columns = [" ".join(str(c).strip().lower().split()) for c in df.columns]
+    df.columns = [" ".join(str(c).strip().lower().replace("_", " ").split()) for c in df.columns]
     need = {"client type", "future index long", "future index short", "future stock long", "future stock short",
             "option index call long", "option index put long", "option index call short", "option index put short"}
     if not need <= set(df.columns):
@@ -750,7 +773,7 @@ def read_fo_ban(path: str | Path):
     day = None
     m = _DATE_DMY_TXT.search(head)
     if m:
-        day = pd.to_datetime(m.group(1), format="%d-%b-%Y", errors="coerce")
+        day = _parse_month_date(m.group(3), m.group(2), m.group(1))
     if day is None or pd.isna(day):
         m2 = _DATE_ISO_TXT.search(head)
         if m2:
@@ -758,7 +781,7 @@ def read_fo_ban(path: str | Path):
     if day is None or pd.isna(day):
         raise BhavcopyError(f"{p.name}: could not parse trade date from {head!r}")
     banned: set[str] = set()
-    if ": NIL" not in head.upper():
+    if not _BAN_NIL_RE.search(head):
         for ln in lines[1:]:
             parts = [x.strip() for x in ln.split(",") if x.strip()]
             sym = parts[-1].upper() if len(parts) >= 2 else (parts[0].upper() if parts else "")

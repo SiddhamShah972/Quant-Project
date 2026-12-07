@@ -302,3 +302,65 @@ def test_fetch_fo_participant_ban_and_mto_with_validation(tmp_path, monkeypatch)
     rm = fetch_mto_delivery(d5, d8, tmp_path / "mto_missing", bhavcopy_dir=bhav, opener=arc)
     assert rm["downloaded"] == 1 and (tmp_path / "mto_missing" / "MTO_05072024.DAT").exists()
     assert not (tmp_path / "mto_missing" / "MTO_08072024.DAT").exists()
+
+
+def test_per_source_holidays_isolated_participant_404s_do_not_block_other_sources(tmp_path, monkeypatch):
+    """Participant-OI 404s in 2010-2011 record only in participants/holidays.txt, never affecting other sources."""
+    from alphaswarm.data.nse_fetch import (
+        fetch_bhavcopies,
+        fetch_fo_ban,
+        fetch_fo_bhavcopies,
+        fetch_mto_delivery,
+        fetch_participant_oi,
+    )
+
+    monkeypatch.setattr(nse_fetch.time, "sleep", lambda s: None)
+    d2011 = dt.date(2011, 1, 4)
+    d2012 = dt.date(2012, 1, 4)
+    part_2012 = (
+        '"Participant wise Open Interest (no. of contracts) in Equity Derivatives as on January 04, 2012",,,,,,,,,,,,,,\n'
+        "CLIENT_TYPE,Future Index Long,Future Index Short,Future Stock Long,Future Stock Short,"
+        "Option Index Call Long,Option Index Put Long,Option Index Call Short,Option Index Put Short,"
+        "Option Stock Call Long,Option Stock Put Long,Option Stock Call Short,Option Stock Put Short,"
+        "Total Long Contracts,Total Short Contracts\n"
+        "FII,100,50,200,100,10,20,30,40,5,5,5,5,320,200\n"
+    ).encode()
+    ban_2011 = b"Securities in Ban For Trade Date 04-January-2011: NIL\n"
+
+    arc = FakeArchive({
+        "cm04JAN2011bhav.csv.zip": _classic_zip(d2011),
+        "fo04JAN2011bhav.csv.zip": _fo_classic_zip(d2011),
+        "MTO_04012011.DAT": _mto_dat(d2011),
+        "fo_secban_04012011.csv": ban_2011,
+        # Note: fao_participant_oi_04012011.csv intentionally absent (404, as on NSE before 2012)
+        "fao_participant_oi_04012012.csv": part_2012,
+    })
+
+    bhav_dir = tmp_path / "bhavcopy"
+    part_dir = tmp_path / "participants"
+    fo_dir = tmp_path / "fo"
+    mto_dir = tmp_path / "mto"
+    ban_dir = tmp_path / "fo_ban"
+
+    # Run participant OI first so its 404 holiday file is already populated for 2011-01-04
+    rp = fetch_participant_oi(d2011, d2011, part_dir, opener=arc)
+    assert rp["downloaded"] == 0 and rp["holidays"] == [d2011.isoformat()]
+    assert d2011.isoformat() in (part_dir / "holidays.txt").read_text()
+
+    # None of bhavcopy, F&O, MTO, or ban list may treat 2011-01-04 as a holiday
+    rb = fetch_bhavcopies(d2011, d2011, bhav_dir, opener=arc)
+    rf = fetch_fo_bhavcopies(d2011, d2011, fo_dir, bhavcopy_dir=bhav_dir, opener=arc)
+    rm = fetch_mto_delivery(d2011, d2011, mto_dir, bhavcopy_dir=bhav_dir, opener=arc)
+    rban = fetch_fo_ban(d2011, d2011, ban_dir, bhavcopy_dir=bhav_dir, opener=arc)
+
+    assert rb["downloaded"] == 1 and rb["holidays"] == []
+    assert rf["downloaded"] == 1 and rf["holidays"] == []
+    assert rm["downloaded"] == 1 and rm["holidays"] == []
+    assert rban["downloaded"] == 1 and rban["holidays"] == []
+    for sub in (bhav_dir, fo_dir, mto_dir, ban_dir):
+        hf = sub / "holidays.txt"
+        assert d2011.isoformat() not in (hf.read_text() if hf.exists() else "")
+
+    # Early-2012 participant OI (CLIENT_TYPE + full month name) downloads cleanly
+    rp2012 = fetch_participant_oi(d2012, d2012, part_dir, opener=arc)
+    assert rp2012["downloaded"] == 1 and (part_dir / "fao_participant_oi_04012012.csv").exists()

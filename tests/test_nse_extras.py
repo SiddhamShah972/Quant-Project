@@ -371,3 +371,101 @@ def test_cli_extras_parsing_and_default_off(tmp_path, monkeypatch):
     assert main(["fetch-nse", "--start", "2024-07-01", "--end", "2024-07-10", "--dir", str(tmp_path),
                  "--sectors", "", "--extras", "delivery,fo,participants,ban", "--no-import"]) == 0
     assert set(called) == {"mto", "fo", "part", "ban"}
+
+
+def test_historical_era_headers_ban_participants_and_american_fo_options(tmp_path):
+    """Real NSE file headers from 2010-2017 parse and validate across all historical format eras."""
+    import datetime as dt
+
+    from alphaswarm.data import nse_fetch
+
+    # 1. F&O Ban list: 2010 full-month populated, 2011 full-month NIL, 2008 spaced ' : Nil', 2017 3-letter NIL
+    ban_2010 = (
+        "Securities in Ban For Trade Date 07-December-2010,\n"
+        "1,COREPROTEC\n"
+        "2,KFA\n"
+        "3,SCI\n"
+    )
+    ban_2011_nil = "Securities in Ban For Trade Date 04-January-2011: NIL\n"
+    ban_2008_nil = "Securities in Ban For Trade Date 04-July-2008 : Nil\n"
+    ban_2017_nil = "Securities in Ban For Trade Date 02-JAN-2017: NIL\n"
+
+    for fname, content, exp_date, exp_syms in (
+        ("fo_secban_07122010.csv", ban_2010, dt.date(2010, 12, 7), {"COREPROTEC", "KFA", "SCI"}),
+        ("fo_secban_04012011.csv", ban_2011_nil, dt.date(2011, 1, 4), set()),
+        ("fo_secban_04072008.csv", ban_2008_nil, dt.date(2008, 7, 4), set()),
+        ("fo_secban_02012017.csv", ban_2017_nil, dt.date(2017, 1, 2), set()),
+    ):
+        raw = content.encode()
+        assert nse_fetch._ban_looks_right(fname, raw)
+        assert nse_fetch._ban_is_for(exp_date, fname, raw)
+        assert not nse_fetch._ban_is_for(exp_date + dt.timedelta(days=1), fname, raw)
+        fp = tmp_path / fname
+        fp.write_bytes(raw)
+        day, syms = read_fo_ban(fp)
+        assert day == pd.Timestamp(exp_date) and syms == exp_syms
+
+    # 2. Participant OI: early-2012 (CLIENT_TYPE + full month), 2014 (Client Type + full month), 2017 (3-letter)
+    p_rows = (
+        "Client,241026,245456,581860,225699,456570,432298,460340,543266,61055,43328,43622,26264,1816137,1544647\n"
+        "DII,61383,712,47009,29263,76795,52136,0,0,6020,0,0,0,243343,29975\n"
+        "FII,300,100,330011,651220,230136,454975,220349,174832,9498,7028,10687,8310,1263726,1281591\n"
+        "Pro,63884,136010,105074,157772,226950,194744,309762,416055,18405,12196,40669,27978,621253,1088246\n"
+        "TOTAL,366593,382278,1063954,1063954,990451,1134153,990451,1134153,94978,62552,94978,62552,3944459,3944459\n"
+    )
+    cols_tail = (
+        ",Future Index Long,Future Index Short,Future Stock Long,Future Stock Short,"
+        "Option Index Call Long,Option Index Put Long,Option Index Call Short,Option Index Put Short,"
+        "Option Stock Call Long,Option Stock Put Long,Option Stock Call Short,Option Stock Put Short,"
+        "Total Long Contracts,Total Short Contracts\n"
+    )
+    part_2012 = (
+        '"Participant wise Open Interest (no. of contracts) in Equity Derivatives as on January 04, 2012",,,,,,,,,,,,,,\n'
+        "CLIENT_TYPE" + cols_tail + p_rows
+    )
+    part_2014 = (
+        '"Participant wise Open Interest (no. of contracts) in Equity Derivatives as on January 02, 2014",,,,,,,,,,,,,,\n'
+        "Client Type" + cols_tail + p_rows
+    )
+    part_2017 = (
+        '"Participant wise Open Interest (no. of contracts) in Equity Derivatives as on Jan 02, 2017",,,,,,,,,,,,,,\n'
+        "Client Type" + cols_tail + p_rows
+    )
+    for fname, content, exp_date in (
+        ("fao_participant_oi_04012012.csv", part_2012, dt.date(2012, 1, 4)),
+        ("fao_participant_oi_02012014.csv", part_2014, dt.date(2014, 1, 2)),
+        ("fao_participant_oi_02012017.csv", part_2017, dt.date(2017, 1, 2)),
+    ):
+        raw = content.encode()
+        assert nse_fetch._part_looks_right(fname, raw), fname
+        assert nse_fetch._part_is_for(exp_date, fname, raw), fname
+        assert not nse_fetch._part_is_for(exp_date + dt.timedelta(days=1), fname, raw), fname
+        fp = tmp_path / fname
+        fp.write_bytes(raw)
+        dfp = read_participant_oi(fp)
+        assert dfp["date"].iloc[0] == pd.Timestamp(exp_date)
+        assert dfp["mkt_fii_idx_fut_net"].iloc[0] == pytest.approx(0.5)
+
+    # 3. F&O Dec 2010 classic bhavcopy with American (CA/PA) and mixed (CA/CE/PA/PE) stock options
+    d_dec10 = pd.Timestamp("2010-12-07")
+    fo_dec10 = _fo_classic(
+        d_dec10,
+        fut_rows=[("AMONLY", "30-Dec-2010", 5000, 100), ("MIXED", "30-Dec-2010", 8000, 200)],
+        opt_rows=[
+            ("AMONLY", "30-Dec-2010", "CA", 400),
+            ("AMONLY", "30-Dec-2010", "PA", 600),
+            ("MIXED", "30-Dec-2010", "CA", 300),
+            ("MIXED", "27-Jan-2011", "CE", 200),
+            ("MIXED", "30-Dec-2010", "PA", 250),
+            ("MIXED", "27-Jan-2011", "PE", 500),
+        ],
+    )
+    fo_zip = tmp_path / "fo07DEC2010bhav.csv.zip"
+    with zipfile.ZipFile(fo_zip, "w") as z:
+        z.writestr("fo07DEC2010bhav.csv", fo_dec10)
+    raw_fo = fo_zip.read_bytes()
+    assert nse_fetch._fo_looks_right(fo_zip.name, raw_fo)
+    assert nse_fetch._is_for(dt.date(2010, 12, 7), fo_zip.name, raw_fo)
+    df_fo = read_fo_bhavcopy(fo_zip).set_index("ticker")
+    assert df_fo.loc["AMONLY", "fo_pcr"] == pytest.approx(600 / 400)
+    assert df_fo.loc["MIXED", "fo_pcr"] == pytest.approx((250 + 500) / (300 + 200))

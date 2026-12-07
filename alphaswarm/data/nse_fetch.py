@@ -59,6 +59,10 @@ FULL_FROM = dt.date(2019, 7, 1)  # the full bhavcopy (with delivery) exists from
 UDIFF_FROM = dt.date(2024, 7, 8)  # the classic bhavcopy ended on 5 July 2024
 MAX_BYTES = 64 * 2**20
 MONTHS = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")
+MONTH_NAMES = (
+    "JANUARY", "FEBRUARY", "MARCH", "APRIL", "MAY", "JUNE",
+    "JULY", "AUGUST", "SEPTEMBER", "OCTOBER", "NOVEMBER", "DECEMBER",
+)
 
 
 def isin_source_for(day: dt.date) -> tuple[str, str]:
@@ -448,18 +452,22 @@ def _fo_looks_right(name: str, data: bytes) -> bool:
 
 def _part_looks_right(name: str, data: bytes) -> bool:
     h = _head(name, data)
-    return h is not None and "CLIENT TYPE" in h and "FUTURE INDEX LONG" in h
+    return h is not None and ("CLIENT TYPE" in h or "CLIENT_TYPE" in h) and "FUTURE INDEX LONG" in h
 
 
 def _part_is_for(day: dt.date, name: str, data: bytes) -> bool:
-    """Match title-line date across NSE spacing quirks ('Jan 04,2021' vs 'Dec 04, 2026')."""
+    """Match title-line date across NSE eras ('January 04, 2012', 'Jan 04,2021', 'Dec 04, 2026')."""
     h = re.sub(r"\s*,\s*", ", ", _head(name, data) or "")
     h = " ".join(h.split())
     mon = MONTHS[day.month - 1]
+    full_mon = MONTH_NAMES[day.month - 1]
     candidates = (
         f"{mon} {day:%d}, {day:%Y}",
         f"{mon} {day.day}, {day:%Y}",
-        day.strftime("%d-%b-%Y").upper(),
+        f"{full_mon} {day:%d}, {day:%Y}",
+        f"{full_mon} {day.day}, {day:%Y}",
+        f"{day:%d}-{mon}-{day:%Y}",
+        f"{day:%d}-{full_mon}-{day:%Y}",
         day.isoformat(),
     )
     return any(c in h for c in candidates)
@@ -471,8 +479,18 @@ def _ban_looks_right(name: str, data: bytes) -> bool:
 
 
 def _ban_is_for(day: dt.date, name: str, data: bytes) -> bool:
+    """Match title-line date across NSE eras ('07-December-2010', '02-Jan-2014', '02-JAN-2017')."""
     h = _head(name, data) or ""
-    return day.strftime("%d-%b-%Y").upper() in h or day.isoformat() in h
+    mon = MONTHS[day.month - 1]
+    full_mon = MONTH_NAMES[day.month - 1]
+    candidates = (
+        f"{day:%d}-{mon}-{day:%Y}",
+        f"{day.day}-{mon}-{day:%Y}",
+        f"{day:%d}-{full_mon}-{day:%Y}",
+        f"{day.day}-{full_mon}-{day:%Y}",
+        day.isoformat(),
+    )
+    return any(c in h for c in candidates)
 
 
 def _mto_looks_right(name: str, data: bytes) -> bool:
