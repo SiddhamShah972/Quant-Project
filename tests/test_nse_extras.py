@@ -431,10 +431,20 @@ def test_historical_era_headers_ban_participants_and_american_fo_options(tmp_pat
         '"Participant wise Open Interest (no. of contracts) in Equity Derivatives as on Jan 02, 2017",,,,,,,,,,,,,,\n'
         "Client Type" + cols_tail + p_rows
     )
+    part_2019 = (
+        "Participant wise Open Interest (no. of contracts) in Equity Derivatives as on Oct 15 2019,,,,,,,,,,,,,,\n"
+        "Client Type" + cols_tail + p_rows
+    )
+    part_2024 = (
+        'Participant wise Open Interest (no. of contracts) in Equity Derivatives as on Mar 21,"2024""""",,,,,,,,,,,,,\n'
+        "Client Type" + cols_tail + p_rows
+    )
     for fname, content, exp_date in (
         ("fao_participant_oi_04012012.csv", part_2012, dt.date(2012, 1, 4)),
         ("fao_participant_oi_02012014.csv", part_2014, dt.date(2014, 1, 2)),
         ("fao_participant_oi_02012017.csv", part_2017, dt.date(2017, 1, 2)),
+        ("fao_participant_oi_15102019.csv", part_2019, dt.date(2019, 10, 15)),
+        ("fao_participant_oi_21032024.csv", part_2024, dt.date(2024, 3, 21)),
     ):
         raw = content.encode()
         assert nse_fetch._part_looks_right(fname, raw), fname

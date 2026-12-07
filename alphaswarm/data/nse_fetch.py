@@ -456,16 +456,16 @@ def _part_looks_right(name: str, data: bytes) -> bool:
 
 
 def _part_is_for(day: dt.date, name: str, data: bytes) -> bool:
-    """Match title-line date across NSE eras ('January 04, 2012', 'Jan 04,2021', 'Dec 04, 2026')."""
-    h = re.sub(r"\s*,\s*", ", ", _head(name, data) or "")
-    h = " ".join(h.split())
+    """Match title-line date across NSE eras ('January 04, 2012', 'Oct 15 2019', 'Jan 04,2021', 'Mar 21,\"2024\"')."""
+    # Normalise commas and stray quotes to spaces so 'Oct 15 2019', 'Jan 04,2021', and 'Mar 21,"2024"' all match.
+    h = " ".join(re.sub(r'[,"]+', " ", _head(name, data) or "").split())
     mon = MONTHS[day.month - 1]
     full_mon = MONTH_NAMES[day.month - 1]
     candidates = (
-        f"{mon} {day:%d}, {day:%Y}",
-        f"{mon} {day.day}, {day:%Y}",
-        f"{full_mon} {day:%d}, {day:%Y}",
-        f"{full_mon} {day.day}, {day:%Y}",
+        f"{mon} {day:%d} {day:%Y}",
+        f"{mon} {day.day} {day:%Y}",
+        f"{full_mon} {day:%d} {day:%Y}",
+        f"{full_mon} {day.day} {day:%Y}",
         f"{day:%d}-{mon}-{day:%Y}",
         f"{day:%d}-{full_mon}-{day:%Y}",
         day.isoformat(),

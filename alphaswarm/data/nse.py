@@ -503,7 +503,7 @@ _MKT_COLS = (
 )
 _MTO_DATE_NUM = re.compile(r"10,MTO,(\d{2})(\d{2})(\d{4})")
 _MTO_DATE_TXT = re.compile(r"TRADE\s+DATE\s*<\s*(\d{1,2}-[A-Z]{3}-\d{4})\s*>", re.I)
-_PART_DATE_MDY = re.compile(r"\b([A-Za-z]{3,9})\s+(\d{1,2})\s*,\s*(\d{4})\b")
+_PART_DATE_MDY = re.compile(r'\b([A-Za-z]{3,9})\s+(\d{1,2})[\s,"]+(\d{4})\b')
 _DATE_DMY_TXT = re.compile(r"\b(\d{1,2})-([A-Za-z]{3,9})-(\d{4})\b")
 _DATE_ISO_TXT = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 _BAN_NIL_RE = re.compile(r":\s*NIL\b", re.I)
