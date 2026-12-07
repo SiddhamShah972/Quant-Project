@@ -1,7 +1,7 @@
 """Factor expression trees: representation, parsing, units and canonical form.
 
-Expressions look like ``cs_rank(neg(ts_delta(close, 5)))``. Leaves are data
-fields; ``window`` is an integer look-back for time-series operators.
+Expressions look like ``cs_rank(div(close, ts_mean(close, 20)))``. Leaves are
+data fields; ``window`` is an integer look-back for time-series operators.
 
 Canonicalisation removes trivial variants so the swarm never pays twice for the
 same hypothesis: double negations, idempotent ranks, monotone transforms inside
@@ -15,13 +15,15 @@ import re
 from dataclasses import dataclass
 from typing import Iterator
 
-from .ops import MAX_WINDOW, OPS
+from .ops import CS_ALLOWED_UNITS, LEVEL_UNITS, MAX_WINDOW, OPS
 
 __all__ = [
     "Node",
     "ParseError",
     "parse",
     "infer_unit",
+    "validate_units",
+    "is_cross_section_safe",
     "canonical",
     "strip_neg",
     "hypothesis_key",
@@ -124,8 +126,20 @@ def _tokenise(text: str) -> list[str]:
     return out
 
 
-def parse(text: str, fields: set[str] | dict) -> Node:
-    """Parse an expression string. Raises :class:`ParseError` with a precise message."""
+def parse(
+    text: str,
+    fields: set[str] | dict,
+    field_units: dict[str, str] | None = None,
+    *,
+    require_cs_safe: bool = True,
+) -> Node:
+    """Parse an expression string. Raises :class:`ParseError` with a precise message.
+
+    When ``field_units`` is provided, units are validated via :func:`validate_units`,
+    rejecting unit mismatches and cross-sectional comparisons (or top-level factor
+    outputs, when ``require_cs_safe`` is True) on back-adjusted ``price`` or
+    ``volume`` levels.
+    """
     if not isinstance(text, str) or not text.strip():
         raise ParseError("empty expression")
     if len(text) > MAX_EXPR_CHARS:
@@ -205,11 +219,13 @@ def parse(text: str, fields: set[str] | dict) -> Node:
     node = expr()
     if pos != len(toks):
         raise ParseError(f"unexpected trailing input starting at {toks[pos]!r}")
+    if field_units is not None:
+        validate_units(node, field_units, require_cs_safe=require_cs_safe)
     return node
 
 
 # --------------------------------------------------------------------------
-# units (dimensional sanity: no adding prices to volumes)
+# units (dimensional sanity & split-safe cross-sectional comparisons)
 # --------------------------------------------------------------------------
 
 
@@ -220,6 +236,50 @@ def infer_unit(node: Node, field_units: dict[str, str]) -> str | None:
     if any(u is None for u in kid_units):
         return None
     return OPS[node.op].unit(*kid_units)
+
+
+def is_cross_section_safe(node: Node, field_units: dict[str, str]) -> bool:
+    """True iff every sub-expression has valid units and the root is dimensionless or value.
+
+    Because backtesters and portfolios rank/z-score every factor cross-sectionally,
+    the final factor unit must also avoid back-adjusted ``price`` and ``volume`` levels.
+    """
+    return infer_unit(node, field_units) in CS_ALLOWED_UNITS
+
+
+def validate_units(
+    node: Node,
+    field_units: dict[str, str],
+    *,
+    require_cs_safe: bool = True,
+) -> str:
+    """Validate units bottom-up, raising :class:`ParseError` with an actionable reason."""
+
+    def _check(n: Node) -> str:
+        if n.is_leaf:
+            u = field_units.get(n.op)
+            if u is None:
+                raise ParseError(f"unit mismatch: unknown unit for field {n.op!r}")
+            return u
+        kid_units = [_check(c) for c in n.children]
+        spec = OPS[n.op]
+        out = spec.unit(*kid_units)
+        if out is None:
+            if spec.kind == "cs" and any(u in LEVEL_UNITS for u in kid_units):
+                raise ParseError(
+                    f"unit mismatch: cross-sectional operator {n.op} cannot take {kid_units[0]!r} level input "
+                    f"(normalise to a ratio, return, time-series rank/z-score, or rupee value first)"
+                )
+            raise ParseError(f"unit mismatch: {n.op} cannot take ({', '.join(kid_units)})")
+        return out
+
+    root_unit = _check(node)
+    if require_cs_safe and root_unit not in CS_ALLOWED_UNITS:
+        raise ParseError(
+            f"unit mismatch: factor output has {root_unit!r} level unit "
+            f"(must be dimensionless or value so cross-sectional ranking does not leak splits)"
+        )
+    return root_unit
 
 
 # --------------------------------------------------------------------------

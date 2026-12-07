@@ -15,7 +15,7 @@ import math
 
 import numpy as np
 
-from .analytics.backtest import BacktestConfig, Backtester
+from .analytics.backtest import BacktestConfig, Backtester, next_rebalance_date
 from .analytics.metrics import finite, periods_per_year, set_periods_per_year, sharpe
 from .analytics.portfolio import PortfolioSpec, book_weights, factor_signal
 from .data.panel import MarketPanel, UniverseConfig, build_universe
@@ -42,13 +42,13 @@ def build_stack(spec_d: dict, panel: MarketPanel):
     uni = build_universe(panel, ucfg)
     ectx = EvalContext(universe=uni, groups=panel.groups, min_assets=bcfg.min_assets)
     ev = Evaluator(panel.fields, ectx)
-    bt = Backtester(panel.forward_returns(bcfg.delay), uni, ectx, bcfg)
+    bt = Backtester(panel.forward_returns(bcfg.delay), uni, ectx, bcfg, dates=panel.dates)
     return spec, bcfg, uni, ev, bt
 
 
-def spec_weights(spec: PortfolioSpec, ev: Evaluator, bt: Backtester, overlay: bool = True):
-    """Combined signal and the book's target weights for every date (risk overlay included)."""
-    return book_weights(ev, bt, spec, overlay=overlay)
+def spec_weights(spec: PortfolioSpec, ev: Evaluator, bt: Backtester, overlay: bool = True, drift: bool = True):
+    """Combined signal and the book's target/held weights for every date (risk overlay included)."""
+    return book_weights(ev, bt, spec, overlay=overlay, drift=drift)
 
 
 def _stack(kb: KnowledgeBase, panel: MarketPanel):
@@ -73,8 +73,12 @@ def generate_targets(state_dir, panel: MarketPanel, capital: float = 1_000_000.0
     kb = KnowledgeBase(state_dir)
     spec, bcfg, uni, ev, bt = _stack(kb, panel)
     t = panel.T - 1 if as_of is None else panel.date_index(as_of)
-    sig, w = spec_weights(spec, ev, bt)
-    row, prev = w[t], (w[t - 1] if t > 0 else np.zeros_like(w[t]))
+    # Use drift=False so decisions never peek at forward returns or emit phantom trades on hold days.
+    sig, w = spec_weights(spec, ev, bt, drift=False)
+    is_rebal = bt.rebal_mask is None or bool(bt.rebal_mask[t])
+    row = w[t]
+    prev = w[t - 1] if t > 0 else np.zeros_like(w[t])
+    trade_w = (row - prev) if is_rebal else np.zeros_like(row)
     if np.abs(row).sum() == 0:
         raise LiveError(
             f"no positions on {panel.dates[t]}: fewer than {bcfg.min_assets} tradable names with valid signals"
@@ -89,7 +93,7 @@ def generate_targets(state_dir, panel: MarketPanel, capital: float = 1_000_000.0
             "target_value": capital * row,
             "last_close": close,
             "target_shares": shares,
-            "trade_weight": row - prev,
+            "trade_weight": trade_w,
             "score": sig[t],
             "tradable": uni[t],
         }
@@ -99,11 +103,14 @@ def generate_targets(state_dir, panel: MarketPanel, capital: float = 1_000_000.0
         {
             "as_of": str(panel.dates[t]),
             "execute": "next close" if bcfg.delay >= 1 else "this close",
+            "rebalance": bcfg.rebalance,
+            "rebalance_day": bool(is_rebal),
+            "next_rebalance": next_rebalance_date(panel.dates[t], bcfg.rebalance),
             "gross": float(np.abs(row).sum()),
             "net": float(row.sum()),
             "n_long": int((row > 0).sum()),
             "n_short": int((row < 0).sum()),
-            "turnover": float(np.abs(row - prev).sum()),
+            "turnover": float(np.abs(trade_w).sum()),
             "factors": len(spec.factors),
         }
     )

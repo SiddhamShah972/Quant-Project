@@ -50,8 +50,10 @@ _OP_DOCS = {
     "ts_sum": "ts_sum(x, d)", "ts_mean": "ts_mean(x, d)", "ts_decay": "ts_decay(x, d) linearly-weighted mean",
     "ts_std": "ts_std(x, d)", "ts_zscore": "ts_zscore(x, d)", "ts_rank": "ts_rank(x, d) in [-0.5, 0.5]",
     "ts_min": "ts_min(x, d)", "ts_max": "ts_max(x, d)", "ts_corr": "ts_corr(x, y, d)",
-    "cs_rank": "cs_rank(x) cross-sectional rank", "cs_zscore": "cs_zscore(x)", "cs_demean": "cs_demean(x)",
-    "grp_demean": "grp_demean(x) subtract sector mean",
+    "cs_rank": "cs_rank(x) cross-sectional rank (dimensionless or value input only)",
+    "cs_zscore": "cs_zscore(x) (dimensionless or value input only)",
+    "cs_demean": "cs_demean(x) (dimensionless or value input only)",
+    "grp_demean": "grp_demean(x) subtract sector mean (dimensionless or value input only)",
 }
 
 
@@ -139,7 +141,14 @@ class LLMResearchAgent(Agent):
                 "rules": [
                     "Only use the listed fields and operators.",
                     "Do not add prices to volumes (units must match for add/sub).",
-                    "Example: cs_rank(neg(ts_delta(close, 5)))",
+                    (
+                        "Cross-sectional operators (cs_rank, cs_zscore, cs_demean, grp_demean) and the final "
+                        "factor output only accept 'dimensionless' or 'value' (rupees) inputs — never "
+                        "back-adjusted 'price' or 'volume' levels (or slog/sign of one), because back-adjusted "
+                        "price and volume levels leak future stock splits. Normalise price or volume first via "
+                        "ratios (e.g. div(close, ts_mean(close, 20))), returns, ts_rank, ts_zscore, or ts_corr."
+                    ),
+                    "Example: cs_rank(div(close, ts_mean(close, 20)))",
                 ],
             },
             "library_already_accepted": lib,

@@ -92,9 +92,13 @@ class FactorRecord:
     accepted_through: str | None = None  # last data date used to accept it; later data is out-of-sample
     status: str = "active"  # active | retired
     retired_reason: str = ""
+    long_only: dict | None = None  # optional long-only active validation metrics when portfolio.long_only is on
 
     def to_dict(self) -> dict:
-        return _clean_floats(asdict(self))
+        d = _clean_floats(asdict(self))
+        if d.get("long_only") is None:
+            d.pop("long_only", None)
+        return d
 
     @classmethod
     def from_dict(cls, d: dict) -> "FactorRecord":

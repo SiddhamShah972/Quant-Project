@@ -9,7 +9,7 @@ import numpy as np
 from ..expr.evaluator import Evaluator
 from ..expr.nodes import canonical, parse, strip_neg
 from ..expr.ops import cs_zscore
-from .backtest import Backtester, FactorRun, long_only_weights, smooth_weights
+from .backtest import Backtester, FactorRun, drift_weights, long_only_weights, smooth_weights
 from .metrics import finite
 from .risk import apply_risk, risk_enabled
 
@@ -114,29 +114,52 @@ def fit_weights(method: str, runs: list[FactorRun], fit: slice, shrinkage: float
     raise ValueError(f"unknown combination method {method!r}")
 
 
-def book_weights(ev: Evaluator, bt: Backtester, spec: PortfolioSpec, overlay: bool = True):
-    """Combined signal and the book's weights: rank -> (long-only) -> smoothing -> (risk overlay)."""
+def book_weights(ev: Evaluator, bt: Backtester, spec: PortfolioSpec, overlay: bool = True,
+                 drift: bool = True):
+    """Combined signal and the book's weights: rank -> (long-only) -> smoothing -> (risk overlay) -> (share drift).
+
+    When ``drift=False``, returns the purely causal rebalance-day target weights (carried flat across
+    hold days without reading forward returns). When ``drift=True`` (default) and ``bt.rebal_mask`` is
+    set (weekly/monthly rebalancing), returns the held weights drifted with stock returns between rebalances.
+    """
     sig = combine(ev, spec.factors, spec.weights)
-    w, _ = bt.weights(sig)
+    w, _ = bt.weights(sig, apply_rebalance=False)
     if spec.long_only:
         w = long_only_weights(w, spec.top_fraction)
-    w = smooth_weights(w, spec.halflife)
+    rebal = bt.rebal_mask
+    w = smooth_weights(w, spec.halflife, rebal=rebal)
     rc = spec.risk_config()
     if overlay and risk_enabled(rc):
         cache = ev.__dict__.setdefault("_risk_models", {})  # the model depends on data only
-        w = apply_risk(w, ev.fields["returns"], rc, cache=cache, long_only=spec.long_only)
+        w = apply_risk(w, ev.fields["returns"], rc, cache=cache, long_only=spec.long_only, rebal=rebal)
+    if rebal is not None:
+        if drift:
+            w, _, _ = drift_weights(w, bt._raw_fwd, rebal)
+        else:
+            out = w.copy()
+            for t in range(1, out.shape[0]):
+                if not rebal[t]:
+                    out[t] = out[t - 1]
+            w = out
     return sig, w
 
 
 def portfolio_run(ev: Evaluator, bt: Backtester, spec: PortfolioSpec) -> tuple[FactorRun, np.ndarray]:
-    sig, w = book_weights(ev, bt, spec)
-    run = bt.run(sig, weights=w)
+    sig, w_target = book_weights(ev, bt, spec, drift=False)
+    rebal = bt.rebal_mask
+    if rebal is not None:
+        w_held, trades, _ = drift_weights(w_target, bt._raw_fwd, rebal)
+        run = bt.run(sig, weights=w_target, apply_rebalance=True)
+    else:
+        w_held, trades = w_target, None
+        run = bt.run(sig, weights=w_target, apply_rebalance=False)
     if bt.cfg.aum > 0:  # price the book's trades with market impact at the configured capital
         from .attribution import impact_costs, impact_inputs
         from .backtest import borrow_cost
 
         adv, sigma = impact_inputs(ev)
-        cost = impact_costs(w, adv, sigma, bt.cfg.aum, bt.cfg.cost_bps, bt.cfg.impact_coef) + borrow_cost(w, bt.cfg)
+        cost = (impact_costs(w_held, adv, sigma, bt.cfg.aum, bt.cfg.cost_bps, bt.cfg.impact_coef, trades=trades)
+                + borrow_cost(w_held, bt.cfg))
         run = FactorRun(run.pnl_gross, np.where(np.isfinite(run.pnl_gross), cost, np.nan), run.turnover, run.ic,
                         run.coverage)
-    return run, w
+    return run, w_held

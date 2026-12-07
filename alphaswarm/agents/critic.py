@@ -17,6 +17,7 @@ unstable           P&L concentrated in a few periods
 redundant          highly correlated with an existing, at-least-as-good factor
 insufficient_data  too few validation days
 style_clone        returns mostly explained by known styles (optional gate)
+weak_long_only     long-only active return (above equal-weight universe) not positive on validation
 =================  ============================================================
 """
 
@@ -24,7 +25,9 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..analytics.backtest import benchmark_run, long_only_factor_run
 from ..analytics.metrics import deflated_sharpe, effective_trials, finite, sharpe
+from ..analytics.portfolio import factor_signal
 from ..bus import Topics
 from ..expr.nodes import canonical, hypothesis_key, parse, strip_neg
 from ..memory import FactorRecord
@@ -50,6 +53,15 @@ class CriticAgent(Agent):
         self.subscribe(Topics.VALIDATION_REQUESTED, self.on_validation_requested)
         self._val_pnls: list[np.ndarray] = []  # this run's validation series (for effective N)
         self.decisions: list[dict] = []
+        self._bench = None
+        self._bench_bt_id: int | None = None
+
+    def _benchmark(self):
+        bt = self.ctx.backtester
+        if self._bench is None or self._bench_bt_id != id(bt):
+            self._bench = benchmark_run(bt)
+            self._bench_bt_id = id(bt)
+        return self._bench
 
     # ------------------------------------------------------------------
     def _segment_series(self, key: str):
@@ -123,6 +135,37 @@ class CriticAgent(Agent):
         if not (np.isfinite(dsr) and dsr >= cfg.min_dsr):
             reasons.append("low_dsr")
 
+        # Additional long-only gate when trading a long-only account: never replaces or loosens
+        # any long-short check above. Uses the oriented expression in the profitable LS direction.
+        long_only_info: dict | None = None
+        pcfg = self.ctx.cfg.portfolio
+        if pcfg.long_only:
+            expr = self.ctx.store.expr(key)
+            sig = factor_signal(self.ctx.evaluator, expr)
+            lo_run, lo_active = long_only_factor_run(
+                self.ctx.backtester, sig, top_fraction=pcfg.top_fraction, bench=self._benchmark()
+            )
+            lo_val = lo_active.pnl_net[va]
+            lo_n = finite(lo_val).size
+            lo_sr = sharpe(lo_val)
+            lo_dsr = deflated_sharpe(lo_val, n_eff, var_sr)
+            lo_tr_sr = sharpe(lo_active.pnl_net[tr])
+            lo_val_stats = lo_active.stats(va)
+            floor = cfg.min_long_only_val_sharpe
+            lo_ok = lo_n >= cfg.min_val_days and np.isfinite(lo_sr) and (
+                lo_sr > 0.0 if floor == 0.0 else lo_sr >= floor
+            )
+            if not lo_ok:
+                reasons.append("weak_long_only")
+            long_only_info = {
+                "train_active_sharpe": lo_tr_sr,
+                "val_active_sharpe": lo_sr,
+                "val_active_dsr": lo_dsr,
+                "val_active_ann_return": lo_val_stats["ann_return"],
+                "val_sharpe": lo_run.stats(va)["sharpe"],
+                "val_turnover": lo_run.stats(va)["turnover"],
+            }
+
         # redundancy against the active library (train + validation returns)
         best_corr, corr_key = 0.0, None
         for rec in kb.active_factors():
@@ -166,6 +209,7 @@ class CriticAgent(Agent):
             "positive_quarter_frac": pos_frac,
             "validation_window": (val_start, val_end),
             "style_r2": style_r2,
+            "long_only": long_only_info,
         }
 
     # ------------------------------------------------------------------
@@ -192,6 +236,9 @@ class CriticAgent(Agent):
                 "max_corr_library": res["max_corr_library"],
                 "corr_with": res["corr_with"],
             }
+            if res["long_only"] is not None:
+                summary["lo_active_val_sharpe"] = res["long_only"]["val_active_sharpe"]
+                summary["lo_active_dsr"] = res["long_only"]["val_active_dsr"]
             self.decisions.append({**summary, "round": self.ctx.round, "verdict": verdict})
             if res["accepted"]:
                 if len(kb.active_factors()) >= self.ctx.cfg.critic.max_library and not res["replaces"]:
@@ -208,7 +255,7 @@ class CriticAgent(Agent):
                     expr=cand["expr"], key=key, origin=cand.get("origin", "?"), operator=cand.get("operator", "?"),
                     round=self.ctx.round, run_id=self.ctx.run_id, train=res["train"],
                     validation=res["validation"], dsr=res["dsr"], rationale=cand.get("rationale", ""),
-                    accepted_through=res["validation_window"][1],
+                    accepted_through=res["validation_window"][1], long_only=res["long_only"],
                 )
                 kb.add_factor(rec)
                 self.ctx.store.protect(key)
@@ -247,7 +294,10 @@ class CriticAgent(Agent):
             res = self.assess(key, count_trial=False)
             # hysteresis: entry needs the full bar, staying only needs the edge not to have reversed;
             # gradual decay is the live monitor's job (statistical test over recent data)
-            hard = [r for r in res["reasons"] if r in ("sign_flip", "insufficient_data")]
+            hard_set = {"sign_flip", "insufficient_data"}
+            if self.ctx.cfg.portfolio.long_only:
+                hard_set.add("weak_long_only")
+            hard = [r for r in res["reasons"] if r in hard_set]
             if hard:
                 kb.retire(key, "failed revalidation: " + ",".join(hard))
                 ctx.store.unprotect(key)
@@ -256,6 +306,7 @@ class CriticAgent(Agent):
             else:
                 rec.validation = res["validation"]
                 rec.train = res["train"]
+                rec.long_only = res["long_only"]
         return retired
 
 

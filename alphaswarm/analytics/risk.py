@@ -182,8 +182,12 @@ def models_for(returns: np.ndarray, cfg, offset: int = 0, cache: dict | None = N
 
 
 def apply_risk(W: np.ndarray, returns: np.ndarray, cfg, offset: int = 0, cache: dict | None = None,
-               long_only: bool = False) -> np.ndarray:
-    """Overlay every row of a (T x N) weight matrix with the model in force at that row."""
+               long_only: bool = False, rebal: np.ndarray | None = None) -> np.ndarray:
+    """Overlay every row of a (T x N) weight matrix with the model in force at that row.
+
+    When ``rebal`` is provided, only rebalance rows are overlaid and intermediate rows carry
+    forward the rebalance-day target (held shares then drift in :func:`drift_weights`).
+    """
     if not risk_enabled(cfg):
         return W
     models = models_for(returns, cfg, offset, cache)
@@ -195,5 +199,8 @@ def apply_risk(W: np.ndarray, returns: np.ndarray, cfg, offset: int = 0, cache: 
         while j + 1 < len(refresh) and refresh[j + 1] <= t:
             j += 1
             model = models[refresh[j]]
-        out[t] = overlay_row(W[t], model, cfg, ann, long_only=long_only)
+        if rebal is None or rebal[t]:
+            out[t] = overlay_row(W[t], model, cfg, ann, long_only=long_only)
+        elif t > 0:
+            out[t] = out[t - 1]
     return out

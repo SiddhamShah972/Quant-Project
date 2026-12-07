@@ -50,10 +50,17 @@ def impact_inputs(ev) -> tuple[np.ndarray, np.ndarray]:
 
 
 def impact_costs(W: np.ndarray, adv: np.ndarray, sigma: np.ndarray, aum: float, fixed_bps: float,
-                 eta: float = 0.1) -> np.ndarray:
-    """Cost per bar, as a fraction of capital, of trading the weight path ``W`` with ``aum`` of capital."""
-    prev = np.vstack([np.zeros((1, W.shape[1])), W[:-1]])
-    dw = np.abs(W - prev)
+                 eta: float = 0.1, trades: np.ndarray | None = None) -> np.ndarray:
+    """Cost per bar, as a fraction of capital, of trading the weight path ``W`` with ``aum`` of capital.
+
+    When ``trades`` is provided (absolute traded notional per name, e.g. zero on hold days under
+    periodic share-holding), costs and market impact are charged only on actual trades, not price drift.
+    """
+    if trades is None:
+        prev = np.vstack([np.zeros((1, W.shape[1])), W[:-1]])
+        dw = np.abs(W - prev)
+    else:
+        dw = np.asarray(trades, dtype=np.float64)
     cost = dw.sum(axis=1) * fixed_bps / 1e4
     if aum <= 0 or eta <= 0:
         return cost
@@ -70,7 +77,8 @@ def impact_costs(W: np.ndarray, adv: np.ndarray, sigma: np.ndarray, aum: float, 
 
 
 def capacity_curve(ev, W: np.ndarray, gross: np.ndarray, seg: slice, fixed_bps: float, eta: float = 0.1,
-                   aums=DEFAULT_AUMS, borrow: np.ndarray | None = None) -> dict:
+                   aums=DEFAULT_AUMS, borrow: np.ndarray | None = None,
+                   trades: np.ndarray | None = None) -> dict:
     """Net Sharpe and return of the book as capital grows; capacity = AUM where Sharpe halves.
 
     ``borrow``: per-bar borrow cost of the book, the same at every size.
@@ -81,14 +89,14 @@ def capacity_curve(ev, W: np.ndarray, gross: np.ndarray, seg: slice, fixed_bps: 
     rows = []
     ann = periods_per_year()
     for aum in aums:
-        cost = impact_costs(W, adv, sigma, aum, fixed_bps, eta) + extra
+        cost = impact_costs(W, adv, sigma, aum, fixed_bps, eta, trades=trades) + extra
         net = np.where(np.isfinite(gross), gross - cost, np.nan)[seg]
         sr = sharpe(net)
         f = finite(net)
         c = finite(np.where(np.isfinite(gross), cost, np.nan)[seg])
         rows.append({"aum": float(aum), "sharpe": sr, "ann_return": float(f.mean() * ann) if f.size else float("nan"),
                      "ann_cost": float(c.mean() * ann) if c.size else float("nan")})
-    zero = impact_costs(W, adv, sigma, 0.0, fixed_bps, eta) + extra
+    zero = impact_costs(W, adv, sigma, 0.0, fixed_bps, eta, trades=trades) + extra
     base = sharpe(np.where(np.isfinite(gross), gross - zero, np.nan)[seg])
     cap = float("inf")
     if np.isfinite(base) and base > 0:

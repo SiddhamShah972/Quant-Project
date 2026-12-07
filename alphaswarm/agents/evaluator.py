@@ -18,7 +18,16 @@ import numpy as np
 
 from ..analytics.backtest import FactorRun
 from ..bus import Topics
-from ..expr.nodes import Node, ParseError, canonical, hypothesis_key, infer_unit, is_degenerate, parse, strip_neg
+from ..expr.nodes import (
+    Node,
+    ParseError,
+    canonical,
+    hypothesis_key,
+    is_cross_section_safe,
+    is_degenerate,
+    parse,
+    strip_neg,
+)
 
 MAX_EXTERNAL_SIZE = 64  # nodes; the genetic search itself stays far below (grammar max_size)
 from .base import Agent
@@ -106,15 +115,21 @@ class EvaluatorAgent(Agent):
             "rationale": cand.get("rationale", ""),
         }
         try:
-            node = canonical(parse(str(cand["expr"]), self.fields))
+            node = canonical(parse(str(cand["expr"]), self.fields, field_units=ctx.panel.field_units))
         except (ParseError, KeyError) as exc:
             return {"base": base, "status": "invalid", "error": str(exc)}
         if node.size() > MAX_EXTERNAL_SIZE:  # proposals from outside the grammar (LLM, CLI) are bounded too
             return {"base": base, "status": "invalid",
                     "error": f"too complex: {node.size()} nodes (limit {MAX_EXTERNAL_SIZE})"}
-        if infer_unit(node, ctx.panel.field_units) is None:
-            return {"base": base, "status": "invalid",
-                    "error": "unit mismatch (e.g. adding a price to a volume, or price*price)"}
+        if not is_cross_section_safe(node, ctx.panel.field_units):
+            return {
+                "base": base,
+                "status": "invalid",
+                "error": (
+                    "unit mismatch: cross-sectional operators and factor outputs "
+                    "require dimensionless or value units"
+                ),
+            }
         if is_degenerate(node):
             return {"base": base, "status": "invalid", "error": "degenerate expression (constant or window too short)"}
         key = hypothesis_key(node)

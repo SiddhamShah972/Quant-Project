@@ -18,9 +18,18 @@ min_price = 0.0
 # and exit a long-only demat portfolio without excessive market impact or illiquid penny stocks.
 min_dollar_volume = 5e7
 
+[split]
+# Trading days dropped between train / validation / holdout so positions opened near the end of one
+# segment cannot overlap with the next. Must be >= delay + holding period (1 + 5 = 6 for weekly).
+embargo = 10
+
 [backtest]
 # about 248 trading sessions a year on NSE
 bars_per_year = 248
+# Rebalance on the first trading session of each calendar week (hold shares with natural return drift
+# in between, paying zero trading cost on hold days). Cuts Indian delivery friction (~30 bps round-trip)
+# roughly 5x compared to daily rebalancing.
+rebalance = "weekly"
 # per side, in bps of value traded: STT on delivery 10 bps + exchange, SEBI, stamp duty, GST ~2-3 bps
 # + brokerage and slippage. Raise it for small caps.
 cost_bps = 15.0

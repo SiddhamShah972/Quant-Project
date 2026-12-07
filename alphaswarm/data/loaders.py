@@ -167,12 +167,18 @@ def from_long_frame(df, sector_map: dict | None = None, max_abs_return: float = 
     df = df.sort_values(["date", "ticker"])
     from .panel import normalise_timestamps
 
-    dates = normalise_timestamps(np.array(sorted(df["date"].unique()), dtype="datetime64[s]"))
+    raw_dates = np.array(sorted(df["date"].unique()), dtype="datetime64[ns]")
+    dates = normalise_timestamps(raw_dates.astype("datetime64[s]"))
     assets = np.array(sorted(df["ticker"].unique()))
+    row_idx = np.searchsorted(raw_dates, df["date"].to_numpy(dtype="datetime64[ns]"))
+    col_idx = np.searchsorted(assets, df["ticker"].to_numpy())
+    shape = (len(dates), len(assets))
     fields = {}
     for c in numeric:
-        wide = df.pivot(index="date", columns="ticker", values=c).reindex(columns=assets)
-        fields[c] = wide.to_numpy(dtype=float)
+        arr = np.full(shape, np.nan, dtype=np.float64)
+        arr[row_idx, col_idx] = df[c].to_numpy(dtype=np.float64, copy=False)
+        fields[c] = arr
+    del df, row_idx, col_idx
     groups = group_names = None
     if sectors:
         group_names = sorted(set(sectors.values()))

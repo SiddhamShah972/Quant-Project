@@ -506,6 +506,68 @@ if HAVE_NUMBA:
                 out[t, j] = cur[j]
         return out
 
+    @njit(**_jit)
+    def smooth_weights_rebal(w, a, rebal):
+        T, N = w.shape
+        out = np.empty((T, N))
+        cur = np.zeros(N)
+        for t in range(T):
+            if rebal[t]:
+                g = 0.0
+                for j in range(N):
+                    g += abs(w[t, j])
+                if g == 0.0:
+                    for j in range(N):
+                        cur[j] = 0.0
+                else:
+                    g2 = 0.0
+                    for j in range(N):
+                        cur[j] = (1.0 - a) * cur[j] + a * w[t, j]
+                        g2 += abs(cur[j])
+                    if g2 > 0.0:
+                        for j in range(N):
+                            cur[j] /= g2
+            for j in range(N):
+                out[t, j] = cur[j]
+        return out
+
+    @njit(**_jit)
+    def drift_weights(w, fwd, rebal):
+        """Hold shares between rebalance dates: weights drift with each stock's return, zero trades on hold days."""
+        T, N = w.shape
+        held = np.empty((T, N))
+        trades = np.zeros((T, N))
+        turnover = np.zeros(T)
+        pre = np.zeros(N)
+        for t in range(T):
+            if rebal[t]:
+                to = 0.0
+                for j in range(N):
+                    c = w[t, j]
+                    d = abs(c - pre[j])
+                    held[t, j] = c
+                    trades[t, j] = d
+                    to += d
+                turnover[t] = to
+            else:
+                for j in range(N):
+                    held[t, j] = pre[j]
+            pnl = 0.0
+            for j in range(N):
+                r = fwd[t, j]
+                if np.isfinite(r):
+                    pnl += held[t, j] * r
+            denom = 1.0 + pnl
+            if denom > 1e-6:
+                for j in range(N):
+                    r = fwd[t, j]
+                    rf = r if np.isfinite(r) else 0.0
+                    pre[j] = held[t, j] * (1.0 + rf) / denom
+            else:
+                for j in range(N):
+                    pre[j] = 0.0
+        return held, trades, turnover
+
 
 def warmup() -> float:
     """Compile (or load cached) kernels up front so the first real call is fast."""
@@ -518,6 +580,8 @@ def warmup() -> float:
     u = np.ones((40, 12), np.bool_)
     g = np.arange(12, dtype=np.int64) % 3
     fw = rng.normal(size=(40, 12))
+    rb = np.zeros(40, np.bool_)
+    rb[::5] = True
     for writable in (True, False):  # evaluator results and fields are read-only at runtime
         x = rng.normal(size=(40, 12))
         y = rng.normal(size=(40, 12))
@@ -538,4 +602,6 @@ def warmup() -> float:
             backtest_core(x, u, has_uni, g, 3, True, fw, fw, 3)
             backtest_core(x, u, has_uni, g, 1, False, fw, fw, 3)
         smooth_weights(x, 0.3)
+        smooth_weights_rebal(x, 0.3, rb)
+        drift_weights(x, fw, rb)
     return time.perf_counter() - t0

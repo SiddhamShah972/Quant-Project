@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .analytics.backtest import BacktestConfig, SplitConfig
+from .analytics.backtest import BacktestConfig, REBALANCE_HOLDING_DAYS, SplitConfig, rebalance_holding_days
 from .data.panel import UniverseConfig
 from .data.synthetic import SyntheticConfig
 
@@ -25,6 +25,7 @@ __all__ = [
     "LLMConfig",
     "AutopilotConfig",
     "RealtimeConfig",
+    "WalkForwardConfig",
     "ComputeConfig",
     "RunConfig",
 ]
@@ -72,6 +73,7 @@ class CriticConfig:
     replace_margin: float = 0.25  # Sharpe improvement needed to replace a correlated factor
     max_library: int = 30
     max_style_r2: float = 1.0  # reject factors whose returns are this much explained by known styles (1.0 = off)
+    min_long_only_val_sharpe: float = 0.0  # when portfolio.long_only is on, require factor long-only active val SR > 0 (>= if > 0)
 
 
 @dataclass
@@ -213,6 +215,17 @@ class RealtimeConfig:
 
 
 @dataclass
+class WalkForwardConfig:
+    """Sequential out-of-sample walk-forward evaluation (see alphaswarm/walkforward.py)."""
+
+    window_days: int = 252  # trading sessions per sequential out-of-sample test window (~1 year)
+    min_train_days: int = 750  # minimum sessions before the first test window (~3 years)
+    step_days: int = 0  # sessions between window starts (0 = non-overlapping, equal to window_days)
+    lookback_days: int = 0  # rolling research window in sessions (0 = expanding from start of history)
+    min_window_days: int = 60  # minimum sessions required to keep a trailing final window
+
+
+@dataclass
 class ComputeConfig:
     cpu: str = "auto"  # auto (compiled numba kernels when installed) | numba | numpy
     gpu: str = "auto"  # auto: calibrate and use only if correct and faster | on | off
@@ -241,6 +254,7 @@ class RunConfig:
     llm: LLMConfig = field(default_factory=LLMConfig)
     autopilot: AutopilotConfig = field(default_factory=AutopilotConfig)
     realtime: RealtimeConfig = field(default_factory=RealtimeConfig)
+    walkforward: WalkForwardConfig = field(default_factory=WalkForwardConfig)
     compute: ComputeConfig = field(default_factory=ComputeConfig)
     state_dir: str = "runs/default"
     cache_mb: int = 512  # sub-expression cache budget per evaluator
@@ -305,6 +319,16 @@ def _problems(c: "RunConfig") -> list[str]:
     at_least(b.min_assets, "backtest.min_assets", 2)
     at_least(b.bars_per_year, "backtest.bars_per_year", 1)
     one_of(b.neutralize, "backtest.neutralize", {"none", "market", "sector"})
+    one_of(b.rebalance, "backtest.rebalance", set(REBALANCE_HOLDING_DAYS))
+    at_least(c.split.embargo, "split.embargo", 0)
+    if b.rebalance in REBALANCE_HOLDING_DAYS and isinstance(b.delay, (int, float)) and not isinstance(b.delay, bool):
+        hold = rebalance_holding_days(b.rebalance)
+        need(
+            isinstance(c.split.embargo, (int, float)) and not isinstance(c.split.embargo, bool)
+            and c.split.embargo >= b.delay + hold,
+            f"split.embargo = {c.split.embargo!r}: must be >= backtest.delay ({b.delay}) + holding period "
+            f"({hold} sessions for rebalance={b.rebalance!r})",
+        )
     u = c.universe
     for name in ("min_price", "min_dollar_volume", "top_n", "min_history"):
         at_least(getattr(u, name), f"universe.{name}", 0)
@@ -322,6 +346,7 @@ def _problems(c: "RunConfig") -> list[str]:
     between(cr.min_dsr, "critic.min_dsr", 0, 1)
     at_least(cr.min_val_days, "critic.min_val_days", 1)
     at_least(cr.max_library, "critic.max_library", 1)
+    at_least(cr.min_long_only_val_sharpe, "critic.min_long_only_val_sharpe", 0)
     one_of(cr.dsr_variance, "critic.dsr_variance", {"null", "empirical"})
     pf = c.portfolio
     need(bool(pf.methods) and set(pf.methods) <= {"equal", "icir", "mvo"},
@@ -360,6 +385,13 @@ def _problems(c: "RunConfig") -> list[str]:
         at_least(getattr(rt, name), f"realtime.{name}", 0)
     at_least(rt.poll_seconds, "realtime.poll_seconds", 1e-3)
     at_least(rt.max_bar_file_mb, "realtime.max_bar_file_mb", 1e-3)
+    wf = c.walkforward
+    at_least(wf.window_days, "walkforward.window_days", 60)
+    at_least(wf.min_train_days, "walkforward.min_train_days", 200)
+    at_least(wf.step_days, "walkforward.step_days", 0)
+    at_least(wf.lookback_days, "walkforward.lookback_days", 0)
+    at_least(wf.min_window_days, "walkforward.min_window_days", 20)
+    need(wf.min_window_days <= wf.window_days, "walkforward.min_window_days must be <= walkforward.window_days")
     al = c.alerts
     at_least(al.min_interval_seconds, "alerts.min_interval_seconds", 0)
     at_least(al.timeout_seconds, "alerts.timeout_seconds", 1e-3)

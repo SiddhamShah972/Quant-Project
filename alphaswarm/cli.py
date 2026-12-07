@@ -33,6 +33,8 @@ def _load_cfg(args) -> RunConfig:
         cfg.llm.enabled = True
     if getattr(args, "cost_bps", None) is not None:
         cfg.backtest.cost_bps = args.cost_bps
+    if getattr(args, "rebalance", None) is not None:
+        cfg.backtest.rebalance = args.rebalance
     if getattr(args, "long_only", False):
         cfg.portfolio.long_only = True
     ap = cfg.autopilot
@@ -46,6 +48,13 @@ def _load_cfg(args) -> RunConfig:
         ap.interval_minutes = args.interval
     if getattr(args, "lookback", None) is not None:
         ap.lookback_days = args.lookback
+        cfg.walkforward.lookback_days = args.lookback
+    if getattr(args, "window_days", None) is not None:
+        cfg.walkforward.window_days = args.window_days
+    if getattr(args, "min_train_days", None) is not None:
+        cfg.walkforward.min_train_days = args.min_train_days
+    if getattr(args, "step_days", None) is not None:
+        cfg.walkforward.step_days = args.step_days
     if getattr(args, "capital", None) is not None and hasattr(ap, "capital"):
         ap.capital = args.capital
     if getattr(args, "simulate_fills", None) is not None:
@@ -101,6 +110,32 @@ def cmd_run(args) -> int:
     return 0
 
 
+def cmd_walkforward(args) -> int:
+    from .walkforward import run_walkforward
+
+    cfg = _load_cfg(args)
+    t0 = time.time()
+
+    def show(info: dict) -> None:
+        pm, am = info["portfolio"], info["active"]
+        sr = f"{pm['sharpe']:+.2f}" if math.isfinite(pm["sharpe"]) else "  –  "
+        ret = f"{100 * pm['total_return']:+6.1f}%" if math.isfinite(pm["total_return"]) else "   –   "
+        act = f"{100 * am['total_return']:+6.1f}%" if math.isfinite(am["total_return"]) else "   –   "
+        print(
+            f"fold {info['fold']:>2} | {info['test_start']} → {info['test_end']} | {info['label']:<20} | "
+            f"net SR {sr} | ret {ret} | active {act} | {info['outcome']} ({info['seconds']:.1f}s)",
+            flush=True,
+        )
+
+    res = run_walkforward(cfg, rounds=args.rounds, progress=None if args.quiet else show)
+    cnt = res["counts"]
+    print(
+        f"\nwalk-forward: {cnt['total']} windows | positive active {cnt['positive_active']} | "
+        f"no edge {cnt['no_edge']} | report: {res['report']} ({time.time() - t0:.0f}s)"
+    )
+    return 0
+
+
 def cmd_library(args) -> int:
     from .memory import KnowledgeBase
 
@@ -127,8 +162,14 @@ def cmd_signals(args) -> int:
     panel = _panel_for(args, cfg)
     df = generate_targets(args.state, panel, capital=args.capital, as_of=args.as_of)
     a = df.attrs
-    print(f"targets as of {a['as_of']} (execute at {a['execute']}): {a['n_long']} long / {a['n_short']} short, "
-          f"gross {a['gross']:.2f}, net {a['net']:+.3f}, turnover {a['turnover']:.2f}")
+    rebal_flag = "yes" if a["rebalance_day"] else "no"
+    print(
+        f"targets as of {a['as_of']} (execute at {a['execute']}): {a['n_long']} long / {a['n_short']} short, "
+        f"gross {a['gross']:.2f}, net {a['net']:+.3f}, turnover {a['turnover']:.2f}, "
+        f"rebalance_day: {rebal_flag}, next_rebalance: {a['next_rebalance']}"
+    )
+    if not a["rebalance_day"]:
+        print(f"not a rebalance day: hold your shares, no orders (next rebalance: {a['next_rebalance']})")
     if args.out:
         df.to_csv(args.out, index=False)
         print(f"written to {args.out}")
@@ -149,21 +190,37 @@ def cmd_health(args) -> int:
 
 
 def cmd_evaluate(args) -> int:
-    from .analytics.backtest import make_segments
+    import numpy as np
+
+    from .analytics.backtest import benchmark_run, long_only_factor_run, make_segments
+    from .expr.nodes import parse
     from .orchestrator import _eval_stack, load_panel
     from .analytics.portfolio import factor_signal
 
     cfg = _load_cfg(args)
     panel = load_panel(cfg.data)
     _, _, ev, bt = _eval_stack(panel, cfg, cfg.cache_mb * 2**20)
-    seg = make_segments(panel.T, cfg.split, cfg.backtest.delay)
+    seg = make_segments(panel.T, cfg.split, cfg.backtest.delay, cfg.backtest.rebalance)
+    bench = benchmark_run(bt) if cfg.portfolio.long_only else None
     for expr in args.expr:
-        run = bt.run(factor_signal(ev, expr))
+        parse(expr, panel.fields, field_units=panel.field_units)
+        sig = factor_signal(ev, expr)
+        run = bt.run(sig)
         print(expr)
         for name in ("train", "validation", "test") if args.all_segments else ("train",):
             st = run.stats(getattr(seg, name))
             print(f"  {name:10s} net SR {st['sharpe']:6.2f} | gross {st['sharpe_gross']:6.2f} | IC {st['ic']:.4f} "
                   f"| turnover {st['turnover']:.2f} | maxDD {st['max_drawdown']:.1%}")
+        if cfg.portfolio.long_only:
+            # Orient in the direction the long-short test found profitable on train
+            gross_tr = run.pnl_gross[seg.train]
+            oriented_sig = -sig if (np.isfinite(gross_tr).any() and float(np.nanmean(gross_tr)) < 0) else sig
+            lo_run, active = long_only_factor_run(bt, oriented_sig, cfg.portfolio.top_fraction, bench=bench)
+            for name in ("train", "validation", "test") if args.all_segments else ("train",):
+                ast = active.stats(getattr(seg, name))
+                lst = lo_run.stats(getattr(seg, name))
+                print(f"  {name + ' LO':10s} act SR {ast['sharpe']:6.2f} | actRet {ast['ann_return']:+6.1%} "
+                      f"| LO SR {lst['sharpe']:6.2f} | turnover {lst['turnover']:.2f}")
     if args.all_segments:
         print("note: looking at validation/test outside the swarm spends their statistical value.")
     return 0
@@ -586,7 +643,8 @@ def cmd_fetch_nse(args) -> int:
                    sectors=sectors, actions=actions, etfs=etfs, isins=isin_dir,
                    delivery_value="delivery" in extras, mto=mto_dir, fo=fo_dir, participants=part_dir,
                    fo_ban=ban_dir, universe_top_n=_nse_universe_top_n(args.config))
-    print(f"built {s['out']}: {s['stocks']} stocks x {s['days']} days ({s['first']} to {s['last']}), "
+    print(f"built {s['out']} ({s['out_mb']:.1f} MB, peak RAM {s['peak_mem_mb']:.0f} MB): "
+          f"{s['stocks']} stocks x {s['days']} days ({s['first']} to {s['last']}), "
           f"{s['adjustments']} split/bonus adjustments, {s['etfs_dropped']} ETFs dropped "
           f"({len(s['etfs_dropped_by_list'])} from list, {len(s['etfs_dropped_by_isin'])} extra by INF ISIN)"
           + (f", {s['with_sector']} stocks with a sector" if sectors else "")
@@ -618,7 +676,8 @@ def cmd_import_nse(args) -> int:
         print(f"  skipped {msg}")
     if len(r["skipped"]) > 5:
         print(f"  ... and {len(r['skipped']) - 5} more skipped")
-    print(f"wrote {r['out']}\nnext: alphaswarm run --data {r['out']} --config configs/nse.toml --state runs/nse")
+    print(f"wrote {r['out']} ({r['out_mb']:.1f} MB, peak RAM {r['peak_mem_mb']:.0f} MB)\n"
+          f"next: alphaswarm run --data {r['out']} --config configs/nse.toml --state runs/nse")
     return 0
 
 
@@ -675,10 +734,28 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--rounds", type=int)
     p.add_argument("--seed", type=int)
     p.add_argument("--cost-bps", type=float)
+    p.add_argument("--rebalance", choices=["daily", "weekly", "monthly"],
+                   help="rebalance schedule: daily, weekly (first session of each week) or monthly")
     p.add_argument("--llm", action="store_true", help="enable the Claude research agent")
     p.add_argument("--no-holdout", action="store_true", help="skip the one-time test-set evaluation")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser("walkforward", help="K-window sequential out-of-sample walk-forward evaluation")
+    data_args(p)
+    p.add_argument("--state", help="output directory for per-fold states and walkforward_report.md")
+    p.add_argument("--rounds", type=int, help="research rounds per fold")
+    p.add_argument("--seed", type=int)
+    p.add_argument("--cost-bps", type=float)
+    p.add_argument("--rebalance", choices=["daily", "weekly", "monthly"],
+                   help="rebalance schedule: daily, weekly or monthly")
+    p.add_argument("--window-days", type=int, help="trading sessions per out-of-sample window (default 252)")
+    p.add_argument("--min-train-days", type=int, help="minimum sessions before the first window (default 750)")
+    p.add_argument("--step-days", type=int, help="sessions between windows (0 = non-overlapping)")
+    p.add_argument("--lookback", type=int, help="rolling research window in sessions (0 = expanding)")
+    p.add_argument("--llm", action="store_true", help="enable the Claude research agent")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(fn=cmd_walkforward)
 
     p = sub.add_parser("library", help="show the factor library")
     p.add_argument("--state", required=True)
@@ -703,6 +780,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("evaluate", help="backtest expressions directly")
     data_args(p)
+    p.add_argument("--rebalance", choices=["daily", "weekly", "monthly"],
+                   help="rebalance schedule: daily, weekly or monthly")
     p.add_argument("expr", nargs="+")
     p.add_argument("--all-segments", action="store_true")
     p.set_defaults(fn=cmd_evaluate)
