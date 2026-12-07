@@ -598,7 +598,7 @@ def test_old_classic_bhavcopy_no_isin_missing_ca_year_warning_and_gap_safety_net
     assert r["years"][2011]["action_files"] == 0
     assert r["years"][2011]["gap_adjustments"] == 1
     assert r["years"][2012]["action_files"] == 1
-    assert r["out_mb"] >= 0.0 and r["peak_mem_mb"] >= 0.0
+    assert r["out_mb"] >= 0.0 and r["peak_mem_mb"] > 0.0
 
     # Unrecorded split in 2011 was still adjusted smoothly by the gap safety net
     panel = load_table(tmp_path / "out.csv")
