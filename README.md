@@ -231,7 +231,7 @@ All agents communicate only through publish/subscribe message buses. Every messa
 | Three-way time split with embargo. The research holdout is *physically removed* from the data the swarm sees. | Tuning on the test set |
 | Information barrier: research agents only ever receive training statistics (enforced by tests) | The search optimising on validation |
 | Deflated Sharpe Ratio over the *effective* number of trials run on overlapping validation data, across runs | "Best of N" luck passing as skill, without the bar rising forever as data rolls forward |
-| No-lookahead property test: 150 random expressions recomputed with the future replaced by garbage, past bit-for-bit identical | Look-ahead bias |
+| No-lookahead property test: 150 random expressions recomputed with the future replaced by garbage, past bit-for-bit identical; cross-sectional operators and factor outputs reject back-adjusted `price` and `volume` levels | Look-ahead bias and future-split leakage |
 | Paper P&L checked against an independent recomputation; positions valued on later data only, never backfilled | A flattering or leaky track record |
 | Champion/challenger deployment; pruning; go flat when nothing valid remains | Deploying a worse model, trading dead factors |
 | Statistical retirement (z-tests vs. expectation) with hysteresis (entry bar ≫ exit bar) | Churning good factors on noise, or keeping broken ones |
@@ -361,7 +361,7 @@ Expressions are small trees, e.g. `neg(ts_decay(returns, 5))`. A higher value me
 
 Before anything is computed, the engine applies:
 
-* **Unit checks**, so it never adds a price to a volume.
+* **Unit checks**, so it never adds a price to a volume. By default (enforced in both the grammar and parser), cross-sectional operators (`cs_rank`, `cs_zscore`, `cs_demean`, `grp_demean`) and final factor outputs accept only `dimensionless` inputs (ratios, returns, or a stock compared with its own past via `ts_rank`/`ts_zscore`/`ts_corr`) or rupee `value` fields (such as `delivery_value` or `fo_oi`), never back-adjusted `price` or `volume` levels (or `slog`/`sign` of one) — preventing future stock splits from leaking into past cross-sectional ranks.
 * **Canonicalisation**, so trivial variants are recognised as the same hypothesis.
 * **Ledger lookup**, so no idea is paid for twice.
 

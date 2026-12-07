@@ -22,7 +22,17 @@ import numpy as np
 
 from . import kernels as _K
 
-__all__ = ["EvalContext", "OpSpec", "OPS", "UNITS", "MAX_WINDOW", "set_backend", "get_backend"]
+__all__ = [
+    "EvalContext",
+    "OpSpec",
+    "OPS",
+    "UNITS",
+    "LEVEL_UNITS",
+    "CS_ALLOWED_UNITS",
+    "MAX_WINDOW",
+    "set_backend",
+    "get_backend",
+]
 
 MAX_WINDOW = 252
 _TIE_RTOL = 1e-12  # relative tolerance for treating two values as tied in time-series ranks
@@ -497,13 +507,20 @@ def grp_demean(ctx, x):
 
 UnitRule = Callable[..., "str | None"]
 
+# Units that scale with a stock's historical split factor when prices/volumes are
+# back-adjusted (prices scale down, share volumes scale up). Cross-sectional ops
+# must never compare stocks on these levels, or future splits leak into past ranks.
+# ``price_level`` and ``volume_level`` mark nonlinear transforms (``slog``, ``sign``)
+# of a price/volume level so the level taint cannot be falsely cancelled by division
+# or time-series normalisation.
+LEVEL_UNITS = frozenset({"price", "volume", "price_level", "volume_level"})
+_NONLINEAR_LEVEL_UNITS = frozenset({"price_level", "volume_level"})
+CS_ALLOWED_UNITS = frozenset({"dimensionless", "value"})
+_TO_NONLINEAR_LEVEL = {"price": "price_level", "volume": "volume_level"}
+
 
 def _keep(u, *_):
     return u
-
-
-def _dimless(*_):
-    return "dimensionless"
 
 
 def _same(u1, u2):
@@ -519,11 +536,37 @@ def _mul(u1, u2):
 
 
 def _div(u1, u2):
+    if u1 in _NONLINEAR_LEVEL_UNITS or u2 in _NONLINEAR_LEVEL_UNITS:
+        return u1 if u2 == "dimensionless" else None
     if u1 == u2:
         return "dimensionless"
     if u2 == "dimensionless":
         return u1
     return None
+
+
+def _nonlinear(u, *_):
+    if u in LEVEL_UNITS:
+        return _TO_NONLINEAR_LEVEL.get(u, u)
+    return "dimensionless"
+
+
+def _ts_norm(u, *_):
+    return None if u in _NONLINEAR_LEVEL_UNITS else "dimensionless"
+
+
+def _ts_corr(u1, u2):
+    if u1 in _NONLINEAR_LEVEL_UNITS or u2 in _NONLINEAR_LEVEL_UNITS:
+        return None
+    return "dimensionless"
+
+
+def _cs_dimless(u, *_):
+    return "dimensionless" if u in CS_ALLOWED_UNITS else None
+
+
+def _cs_keep(u, *_):
+    return u if u in CS_ALLOWED_UNITS else None
 
 
 @dataclass(frozen=True)
@@ -549,22 +592,22 @@ OPS: dict[str, OpSpec] = dict(
         _spec("div", 2, False, "elem", op_div, _div, "arith"),
         _spec("neg", 1, False, "elem", op_neg, _keep, "arith"),
         _spec("abs", 1, False, "elem", op_abs, _keep, "arith"),
-        _spec("sign", 1, False, "elem", op_sign, _dimless, "nonlinear"),
-        _spec("slog", 1, False, "elem", op_slog, _dimless, "nonlinear"),
+        _spec("sign", 1, False, "elem", op_sign, _nonlinear, "nonlinear"),
+        _spec("slog", 1, False, "elem", op_slog, _nonlinear, "nonlinear"),
         _spec("ts_delay", 1, True, "ts", ts_delay, _keep, "lag"),
         _spec("ts_delta", 1, True, "ts", ts_delta, _keep, "change"),
         _spec("ts_sum", 1, True, "ts", ts_sum, _keep, "smooth"),
         _spec("ts_mean", 1, True, "ts", ts_mean, _keep, "smooth"),
         _spec("ts_decay", 1, True, "ts", ts_decay, _keep, "smooth"),
         _spec("ts_std", 1, True, "ts", ts_std, _keep, "risk"),
-        _spec("ts_zscore", 1, True, "ts", ts_zscore, _dimless, "normalise"),
-        _spec("ts_rank", 1, True, "ts", ts_rank, _dimless, "normalise"),
+        _spec("ts_zscore", 1, True, "ts", ts_zscore, _ts_norm, "normalise"),
+        _spec("ts_rank", 1, True, "ts", ts_rank, _ts_norm, "normalise"),
         _spec("ts_min", 1, True, "ts", ts_min, _keep, "extreme"),
         _spec("ts_max", 1, True, "ts", ts_max, _keep, "extreme"),
-        _spec("ts_corr", 2, True, "ts", ts_corr, lambda *_: "dimensionless", "dependence"),
-        _spec("cs_rank", 1, False, "cs", cs_rank, _dimless, "rank"),
-        _spec("cs_zscore", 1, False, "cs", cs_zscore, _dimless, "rank"),
-        _spec("cs_demean", 1, False, "cs", cs_demean, _keep, "neutralise"),
-        _spec("grp_demean", 1, False, "cs", grp_demean, _keep, "neutralise"),
+        _spec("ts_corr", 2, True, "ts", ts_corr, _ts_corr, "dependence"),
+        _spec("cs_rank", 1, False, "cs", cs_rank, _cs_dimless, "rank"),
+        _spec("cs_zscore", 1, False, "cs", cs_zscore, _cs_dimless, "rank"),
+        _spec("cs_demean", 1, False, "cs", cs_demean, _cs_keep, "neutralise"),
+        _spec("grp_demean", 1, False, "cs", grp_demean, _cs_keep, "neutralise"),
     ]
 )

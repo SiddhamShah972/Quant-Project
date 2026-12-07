@@ -136,3 +136,94 @@ def test_value_units_and_mkt_fields_excluded_from_grammar_and_llm():
     _, user_prompt = agent.build_prompt(3)
     assert "fo_oi (value)" in user_prompt
     assert "mkt_fii_idx_fut_net" not in user_prompt
+
+
+def test_cross_sectional_level_taint_in_units_grammar_parse_and_llm():
+    import json
+    from types import SimpleNamespace
+
+    from alphaswarm.agents.llm_researcher import LLMResearchAgent
+    from alphaswarm.bus import MessageBus
+    from alphaswarm.config import LLMConfig
+    from alphaswarm.expr.nodes import is_cross_section_safe
+
+    fields = {**FIELDS, "delivery_value": "value", "fo_oi": "value", "fo_oi_chg": "value"}
+    g = Grammar(field_units=fields, limits=GrammarLimits(max_depth=5, max_size=15), has_groups=True)
+
+    # Nonlinear functions of a single price or volume level must keep the level taint
+    # and must not be laundered back into dimensionless via division or ts_zscore/ts_corr.
+    assert infer_unit(parse("slog(close)", fields), fields) == "price_level"
+    assert infer_unit(parse("sign(close)", fields), fields) == "price_level"
+    assert infer_unit(parse("slog(volume)", fields), fields) == "volume_level"
+    assert infer_unit(parse("sign(volume)", fields), fields) == "volume_level"
+    assert infer_unit(parse("slog(ts_mean(close, 20))", fields), fields) == "price_level"
+    assert infer_unit(parse("sign(ts_delta(close, 5))", fields), fields) == "price_level"
+    assert infer_unit(parse("div(slog(close), close)", fields), fields) is None
+    assert infer_unit(parse("div(sign(close), close)", fields), fields) is None
+    assert infer_unit(parse("div(slog(close), slog(open))", fields), fields) is None
+    assert infer_unit(parse("ts_zscore(slog(close), 20)", fields), fields) is None
+    assert infer_unit(parse("ts_corr(slog(close), volume, 20)", fields), fields) is None
+
+    # Nonlinear ops on split-invariant units stay safe.
+    assert infer_unit(parse("sign(returns)", fields), fields) == "dimensionless"
+    assert infer_unit(parse("slog(returns)", fields), fields) == "dimensionless"
+    assert infer_unit(parse("slog(delivery_value)", fields), fields) == "dimensionless"
+    assert infer_unit(parse("sign(fo_oi_chg)", fields), fields) == "dimensionless"
+
+    rejected = [
+        "cs_rank(close)",
+        "cs_rank(ts_mean(volume, 20))",
+        "cs_zscore(high)",
+        "cs_demean(close)",
+        "grp_demean(volume)",
+        "cs_rank(ts_delta(close, 5))",
+        "cs_rank(slog(close))",
+        "cs_rank(slog(volume))",
+        "cs_rank(sign(close))",
+        "cs_rank(div(sign(close), close))",
+        "cs_rank(div(slog(close), close))",
+        "ts_mean(close, 20)",
+        "ts_mean(volume, 20)",
+        "slog(close)",
+    ]
+    for expr in rejected:
+        node = parse(expr, fields)
+        assert not g.is_valid(node), f"Grammar should reject {expr}"
+        assert not is_cross_section_safe(node, fields), f"should not be cs-safe: {expr}"
+        with pytest.raises(ParseError, match="unit mismatch"):
+            parse(expr, fields, field_units=fields)
+
+    accepted = [
+        "cs_rank(div(close, ts_mean(close, 20)))",
+        "cs_rank(div(volume, ts_mean(volume, 20)))",
+        "cs_rank(delivery_value)",
+        "cs_zscore(fo_oi)",
+        "cs_demean(returns)",
+        "grp_demean(ts_rank(close, 20))",
+        "cs_rank(ts_zscore(volume, 20))",
+        "cs_rank(ts_corr(close, volume, 20))",
+        "cs_rank(slog(delivery_value))",
+        "cs_rank(div(fo_oi_chg, fo_oi))",
+        "ts_mean(mul(sign(returns), ts_zscore(volume, 20)), 5)",
+    ]
+    for expr in accepted:
+        node = parse(expr, fields, field_units=fields)
+        assert g.is_valid(node), f"Grammar should accept {expr}"
+        assert is_cross_section_safe(node, fields), f"should be cs-safe: {expr}"
+
+    # LLM prompt states the rule and gives a valid example.
+    ctx = SimpleNamespace(
+        cfg=SimpleNamespace(llm=LLMConfig(enabled=True)),
+        panel=SimpleNamespace(field_units=fields, groups=None),
+        kb=SimpleNamespace(active_factors=lambda: []),
+        rng=np.random.default_rng(0),
+    )
+    agent = LLMResearchAgent(MessageBus(), ctx)
+    _, user_prompt = agent.build_prompt(3)
+    payload = json.loads(user_prompt)
+    rules_text = " ".join(payload["grammar"]["rules"])
+    assert "dimensionless" in rules_text and "value" in rules_text and "splits" in rules_text
+    ex_rule = [r for r in payload["grammar"]["rules"] if r.startswith("Example:")]
+    assert ex_rule
+    ex_expr = ex_rule[0].split("Example:", 1)[1].strip()
+    assert g.is_valid(parse(ex_expr, fields, field_units=fields))

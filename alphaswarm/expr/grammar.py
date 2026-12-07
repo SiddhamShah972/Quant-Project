@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from .nodes import Node, canonical, infer_unit, is_degenerate
+from .nodes import Node, canonical, is_cross_section_safe, is_degenerate
 from .ops import OPS
 
 __all__ = ["Grammar", "GrammarLimits", "MUTATION_OPERATORS", "is_market_field"]
@@ -86,7 +86,7 @@ class Grammar:
     def is_valid(self, node: Node) -> bool:
         if node.depth() > self.limits.max_depth or node.size() > self.limits.max_size:
             return False
-        if infer_unit(node, self.field_units) is None:
+        if not is_cross_section_safe(node, self.field_units):
             return False
         if is_degenerate(node):
             return False
@@ -125,24 +125,84 @@ class Grammar:
         }
         return self._choice(rng, cand)
 
+    def _unit_weights(self, allowed: set[str] | frozenset[str] | None = None) -> dict[str, float]:
+        totals: dict[str, float] = {}
+        for f, w in self.field_weights.items():
+            u = self.field_units[f]
+            if allowed is None or u in allowed:
+                totals[u] = totals.get(u, 0.0) + max(w, 1e-6)
+        return totals
+
     def random_tree(self, rng, max_depth: int | None = None) -> Node:
         max_depth = max_depth or self.limits.max_depth
+        unit_totals = self._unit_weights()
+        cs_units = {"dimensionless": sum(w for u, w in unit_totals.items() if u != "value") or 1.0}
+        if "value" in unit_totals:
+            cs_units["value"] = unit_totals["value"]
 
-        def grow(depth: int) -> Node:
+        _SAME_OPS = {
+            "add", "sub", "mul", "div", "neg", "abs",
+            "ts_delay", "ts_delta", "ts_sum", "ts_mean", "ts_decay", "ts_std", "ts_min", "ts_max",
+        }
+        _VALUE_OPS = _SAME_OPS | {"cs_demean", "grp_demean"}
+
+        def fields_for(unit: str) -> dict[str, float]:
+            return {f: w for f, w in self.field_weights.items() if self.field_units[f] == unit}
+
+        def sample_op_for(unit: str, depth: int) -> str:
+            if unit == "dimensionless":
+                if depth <= 2 and not fields_for("dimensionless"):
+                    allowed = {"div", "ts_rank", "ts_zscore", "ts_corr"}
+                    if "value" in unit_totals:
+                        allowed |= {"cs_rank", "cs_zscore", "sign", "slog"}
+                    cand = {k: v for k, v in self.op_weights.items() if k in allowed}
+                else:
+                    cand = self.op_weights
+            elif unit == "value":
+                cand = {k: v for k, v in self.op_weights.items() if k in _VALUE_OPS}
+            else:
+                cand = {k: v for k, v in self.op_weights.items() if k in _SAME_OPS}
+            return self._choice(rng, cand or self.op_weights)
+
+        def child_units(op: str, unit: str) -> tuple[str, ...]:
+            if op in ("ts_rank", "ts_zscore"):
+                return (self._choice(rng, unit_totals),)
+            if op == "ts_corr":
+                return (self._choice(rng, unit_totals), self._choice(rng, unit_totals))
+            if op in ("cs_rank", "cs_zscore", "sign", "slog"):
+                return (self._choice(rng, cs_units),)
+            if op == "div":
+                if unit == "dimensionless":
+                    u = self._choice(rng, unit_totals)
+                    return (u, u)
+                return (unit, "dimensionless")
+            if op == "mul":
+                if unit == "dimensionless":
+                    return ("dimensionless", "dimensionless")
+                return (unit, "dimensionless") if rng.random() < 0.5 else ("dimensionless", unit)
+            return (unit,) * OPS[op].arity
+
+        def grow(depth: int, unit: str) -> Node:
             p_leaf = 0.0 if depth == max_depth else min(0.9, 0.35 + 0.12 * (max_depth - depth))
-            if depth <= 1 or (depth < max_depth and rng.random() < p_leaf):
+            f_cand = fields_for(unit)
+            if f_cand and (depth <= 1 or (depth < max_depth and rng.random() < p_leaf)):
+                return Node(self._choice(rng, f_cand))
+            if depth <= 1:
                 return self.sample_field(rng)
-            op = self.sample_op(rng)
+            op = sample_op_for(unit, depth)
             spec = OPS[op]
-            kids = tuple(grow(depth - 1) for _ in range(spec.arity))
+            kids = tuple(grow(depth - 1, cu) for cu in child_units(op, unit))
             return Node(op, kids, self.sample_window(rng) if spec.has_window else None)
 
         for _ in range(50):
-            node = self.finalize(grow(max_depth))
+            root_unit = self._choice(rng, cs_units)
+            node = self.finalize(grow(max_depth, root_unit))
             if node is not None and not node.is_leaf:
                 return node
-        # always-valid fallback
-        return Node("cs_rank", (Node("ts_delta", (self.sample_field(rng),), self.sample_window(rng)),))
+        # always-valid, split-safe fallback (ts_rank is dimensionless on any field)
+        win_choices = {w: v for w, v in self.window_weights.items() if w >= 3} or self.window_weights
+        inner = Node("ts_rank", (self.sample_field(rng),), int(self._choice(rng, win_choices)))
+        return Node("cs_rank", (inner,)) if max_depth >= 3 else inner
 
     # ------------------------------------------------------------------
     # variation operators (return None when they fail to produce a valid child)

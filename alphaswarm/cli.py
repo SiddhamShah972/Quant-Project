@@ -187,6 +187,7 @@ def cmd_evaluate(args) -> int:
     import numpy as np
 
     from .analytics.backtest import benchmark_run, long_only_factor_run, make_segments
+    from .expr.nodes import parse
     from .orchestrator import _eval_stack, load_panel
     from .analytics.portfolio import factor_signal
 
@@ -196,6 +197,7 @@ def cmd_evaluate(args) -> int:
     seg = make_segments(panel.T, cfg.split, cfg.backtest.delay, cfg.backtest.rebalance)
     bench = benchmark_run(bt) if cfg.portfolio.long_only else None
     for expr in args.expr:
+        parse(expr, panel.fields, field_units=panel.field_units)
         sig = factor_signal(ev, expr)
         run = bt.run(sig)
         print(expr)
