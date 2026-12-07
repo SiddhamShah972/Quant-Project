@@ -10,6 +10,7 @@ bar it is held. All series are aligned on the *signal* date.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import date, timedelta
 
 import numpy as np
 
@@ -34,6 +35,7 @@ __all__ = [
     "rebalance_holding_days",
     "rebalance_mask",
     "is_rebalance_bar",
+    "next_rebalance_date",
     "drift_step",
     "drift_weights",
 ]
@@ -88,6 +90,30 @@ def is_rebalance_bar(prev_ts, cur_ts, rebalance: str) -> bool:
     if rebalance == "weekly":
         return int((d1.astype("int64") + 3) // 7) != int((d0.astype("int64") + 3) // 7)
     return d1.astype("datetime64[M]") != d0.astype("datetime64[M]")
+
+
+def next_rebalance_date(cur_ts, rebalance: str) -> str:
+    """Calendar ISO date of the next rebalance session after ``cur_ts`` (purely date-based, no look-ahead).
+
+    For ``"daily"``, returns the next weekday; for ``"weekly"``, the Monday of the next ISO week;
+    for ``"monthly"``, the first weekday of the next calendar month. If that calendar day is an
+    exchange holiday, the engine automatically rebalances on the first trading session after it.
+    """
+    if rebalance not in REBALANCE_HOLDING_DAYS:
+        raise ValueError(f"unknown rebalance schedule {rebalance!r}; expected one of {sorted(REBALANCE_HOLDING_DAYS)}")
+    cur: date = np.datetime64(cur_ts, "D").astype(object)
+    wd = cur.weekday()
+    if rebalance == "daily":
+        nxt = cur + timedelta(days=1 if wd < 4 else 7 - wd)
+    elif rebalance == "weekly":
+        nxt = cur + timedelta(days=7 - wd)
+    else:
+        nxt = date(cur.year + (cur.month == 12), (cur.month % 12) + 1, 1)
+        if nxt.weekday() == 5:
+            nxt += timedelta(days=2)
+        elif nxt.weekday() == 6:
+            nxt += timedelta(days=1)
+    return nxt.isoformat()
 
 
 def drift_step(w: np.ndarray, r: np.ndarray) -> np.ndarray:

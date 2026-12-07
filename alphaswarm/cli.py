@@ -162,8 +162,14 @@ def cmd_signals(args) -> int:
     panel = _panel_for(args, cfg)
     df = generate_targets(args.state, panel, capital=args.capital, as_of=args.as_of)
     a = df.attrs
-    print(f"targets as of {a['as_of']} (execute at {a['execute']}): {a['n_long']} long / {a['n_short']} short, "
-          f"gross {a['gross']:.2f}, net {a['net']:+.3f}, turnover {a['turnover']:.2f}")
+    rebal_flag = "yes" if a["rebalance_day"] else "no"
+    print(
+        f"targets as of {a['as_of']} (execute at {a['execute']}): {a['n_long']} long / {a['n_short']} short, "
+        f"gross {a['gross']:.2f}, net {a['net']:+.3f}, turnover {a['turnover']:.2f}, "
+        f"rebalance_day: {rebal_flag}, next_rebalance: {a['next_rebalance']}"
+    )
+    if not a["rebalance_day"]:
+        print(f"not a rebalance day: hold your shares, no orders (next rebalance: {a['next_rebalance']})")
     if args.out:
         df.to_csv(args.out, index=False)
         print(f"written to {args.out}")

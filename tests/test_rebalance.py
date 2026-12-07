@@ -413,3 +413,135 @@ def test_daily_rebalance_regression_unchanged(market):
     r1, r2 = bt_no_dates.run(sig), bt_daily.run(sig)
     for field in ("pnl_gross", "cost", "turnover", "ic", "coverage"):
         np.testing.assert_allclose(getattr(r1, field), getattr(r2, field), equal_nan=True, atol=0.0)
+
+
+def test_next_rebalance_date_calendar_rules():
+    from alphaswarm.analytics.backtest import next_rebalance_date
+
+    # Daily: next weekday (including special Sat/Sun sessions rolling to Monday)
+    assert next_rebalance_date("2026-12-03", "daily") == "2026-12-04"  # Thu -> Fri
+    assert next_rebalance_date("2026-12-04", "daily") == "2026-12-07"  # Fri -> Mon
+    assert next_rebalance_date("2026-12-05", "daily") == "2026-12-07"  # Sat -> Mon
+    assert next_rebalance_date("2026-12-06", "daily") == "2026-12-07"  # Sun -> Mon
+
+    # Weekly: Monday of the next ISO week
+    assert next_rebalance_date("2026-12-07", "weekly") == "2026-12-14"  # Mon -> next Mon
+    assert next_rebalance_date("2026-12-09", "weekly") == "2026-12-14"  # Wed -> next Mon
+    assert next_rebalance_date("2026-12-11", "weekly") == "2026-12-14"  # Fri -> next Mon
+
+    # Monthly: first weekday of the next calendar month
+    assert next_rebalance_date("2026-01-15", "monthly") == "2026-02-02"  # 2026-02-01 is Sun -> Mon
+    assert next_rebalance_date("2026-07-15", "monthly") == "2026-08-03"  # 2026-08-01 is Sat -> Mon
+    assert next_rebalance_date("2026-12-04", "monthly") == "2027-01-01"  # Dec -> Jan Fri
+
+
+def test_generate_targets_weekly_hold_day_rebalance_day_and_cli(market, tmp_path, capsys):
+    """Weekly generate_targets uses drift=False: zero trades on hold days, exact backtest target on rebalance days."""
+    from dataclasses import asdict
+
+    from alphaswarm.analytics.backtest import next_rebalance_date
+    from alphaswarm.cli import main
+    from alphaswarm.config import RunConfig
+    from alphaswarm.live import build_stack, generate_targets, spec_weights
+    from alphaswarm.memory import KnowledgeBase
+
+    ucfg = UniverseConfig(min_price=1.0, min_history=20)
+    bcfg = BacktestConfig(delay=1, min_assets=10, cost_bps=5.0, rebalance="weekly")
+    spec = PortfolioSpec(
+        factors=["neg(ts_sum(returns, 5))"],
+        weights=[1.0],
+        method="equal",
+        halflife=5.0,
+        long_only=True,
+        top_fraction=0.25,
+    )
+    spec_d = spec.to_dict()
+    spec_d["universe"] = asdict(ucfg)
+    spec_d["backtest"] = asdict(bcfg)
+
+    state_dir = tmp_path / "weekly_state"
+    kb = KnowledgeBase(state_dir)
+    kb.portfolio_spec = spec_d
+    kb.save()
+
+    spec_loaded, _, _, ev, bt = build_stack(spec_d, market)
+    _, w_target = spec_weights(spec_loaded, ev, bt, drift=False)
+    _, w_drifted = spec_weights(spec_loaded, ev, bt, drift=True)
+
+    rebal = rebalance_mask(market.dates, "weekly")
+    # Pick a weekly rebalance bar well past warm-up that is followed by mid-week hold days.
+    t_rebal = next(
+        t for t in range(80, market.T - 10)
+        if rebal[t] and not rebal[t + 1] and not rebal[t + 2] and np.abs(w_target[t]).sum() > 0
+    )
+    t_hold = t_rebal + 2  # mid-week hold day (e.g. Wednesday)
+    assert not rebal[t_hold]
+    # Sanity check: drifted weights really do differ from the rebalance target on the hold day.
+    assert np.max(np.abs(w_drifted[t_hold] - w_target[t_rebal])) > 1e-4
+
+    # 1. Rebalance day: matches backtest target, rebalance_day=True, non-zero trade_weight.
+    df_rebal = generate_targets(state_dir, market, capital=1e6, as_of=market.dates[t_rebal])
+    assert df_rebal.attrs["rebalance_day"] is True
+    assert df_rebal.attrs["rebalance"] == "weekly"
+    assert df_rebal.attrs["next_rebalance"] == next_rebalance_date(market.dates[t_rebal], "weekly")
+    got_rebal = dict(zip(df_rebal["ticker"], df_rebal["weight"]))
+    got_trade = dict(zip(df_rebal["ticker"], df_rebal["trade_weight"]))
+    expected_rebal = w_target[t_rebal]
+    expected_trade = w_target[t_rebal] - w_target[t_rebal - 1]
+    for j, ticker in enumerate(market.assets):
+        assert got_rebal.get(ticker, 0.0) == pytest.approx(expected_rebal[j], abs=1e-12)
+        assert got_trade.get(ticker, 0.0) == pytest.approx(expected_trade[j], abs=1e-12)
+    assert df_rebal.attrs["turnover"] > 0.0
+
+    # 2. Mid-week hold day: reports last rebalance target, trade_weight == 0, rebalance_day=False.
+    df_hold = generate_targets(state_dir, market, capital=1e6, as_of=market.dates[t_hold])
+    assert df_hold.attrs["rebalance_day"] is False
+    assert df_hold.attrs["rebalance"] == "weekly"
+    assert df_hold.attrs["next_rebalance"] == next_rebalance_date(market.dates[t_hold], "weekly")
+    assert df_hold.attrs["turnover"] == 0.0
+    assert (df_hold["trade_weight"] == 0.0).all()
+    got_hold = dict(zip(df_hold["ticker"], df_hold["weight"]))
+    for j, ticker in enumerate(market.assets):
+        assert got_hold.get(ticker, 0.0) == pytest.approx(expected_rebal[j], abs=1e-12)
+
+    # 3. Past as_of must not depend on future prices after t_hold (old drift=True leaked fwd returns).
+    corrupted = market.slice(0, None)
+    rng = np.random.default_rng(99)
+    for k, arr in corrupted.fields.items():
+        arr[t_hold + 1 :] = arr[t_hold + 1 :] * rng.lognormal(0.0, 0.5, size=arr[t_hold + 1 :].shape)
+    df_hold_corrupt = generate_targets(state_dir, corrupted, capital=1e6, as_of=market.dates[t_hold])
+    assert df_hold_corrupt.attrs == df_hold.attrs
+    np.testing.assert_allclose(df_hold_corrupt["weight"].to_numpy(), df_hold["weight"].to_numpy(), atol=0.0)
+    np.testing.assert_allclose(df_hold_corrupt["trade_weight"].to_numpy(), 0.0, atol=0.0)
+
+    # 4. CLI `alphaswarm signals` output reports rebalance_day, next_rebalance, and hold-day guidance.
+    csv_path = tmp_path / "market.csv"
+    rows = []
+    for ti in range(market.T):
+        dstr = str(market.dates[ti])
+        for j, ticker in enumerate(market.assets):
+            rows.append((dstr, ticker, market.close[ti, j], market.fields["volume"][ti, j]))
+    import pandas as pd
+
+    pd.DataFrame(rows, columns=["date", "ticker", "close", "volume"]).to_csv(csv_path, index=False)
+    cfg = RunConfig()
+    cfg.data.source = "csv"
+    cfg.data.path = str(csv_path)
+    cfg.backtest = bcfg
+    cfg.universe = ucfg
+    cfg_path = tmp_path / "cfg.json"
+    cfg.save(cfg_path)
+
+    assert main(["signals", "--config", str(cfg_path), "--state", str(state_dir),
+                 "--as-of", str(market.dates[t_hold])]) == 0
+    out_hold = capsys.readouterr().out
+    assert "rebalance_day: no" in out_hold
+    assert "not a rebalance day: hold your shares, no orders" in out_hold
+    assert df_hold.attrs["next_rebalance"] in out_hold
+
+    assert main(["signals", "--config", str(cfg_path), "--state", str(state_dir),
+                 "--as-of", str(market.dates[t_rebal])]) == 0
+    out_rebal = capsys.readouterr().out
+    assert "rebalance_day: yes" in out_rebal
+    assert "not a rebalance day" not in out_rebal
+    assert df_rebal.attrs["next_rebalance"] in out_rebal
