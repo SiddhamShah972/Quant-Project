@@ -22,6 +22,8 @@ AlphaSwarm automates the whole cycle with eleven cooperating agents and puts the
 * **Risk and capacity.** An optional risk overlay (statistical risk model, beta neutrality, position caps, volatility target) is applied identically in backtests, the autopilot and real time. Every report says how much capital the book can take before market impact halves its Sharpe, how much of its return is just known styles, and how fast its edge decays.
 * **Fast compute.** Compiled multicore kernels make research 3.7 to 5.5x faster than NumPy. An optional GPU backend switches on only after it proves itself correct and faster on your machine.
 
+**Demo:** [siddhamshah972.github.io/Quant-Project/demo](https://siddhamshah972.github.io/Quant-Project/demo/) shows a full run (research, critic, portfolio, live paper trading) on synthetic data, next to the honest results on real NSE data. Rebuild it with `python scripts/build_demo.py`.
+
 **See it working:** open [`docs/how_it_works.html`](docs/how_it_works.html) in a browser for an animated map of the whole machine, the two speeds, the safeguards and the results. To watch a running engine, `alphaswarm dashboard --state <dir>` serves a live dashboard (equity curve, latency, positions, factor library, agent events).
 
 On synthetic markets with planted alphas the loop finds them and trades them profitably, entirely on data it had never seen. On pure noise it **never deploys anything** (see [Validation](#validation)).

@@ -1,0 +1,9 @@
+# Public demo: the owner's NSE trading style (long-only, weekly rebalancing) on synthetic data.
+# Synthetic prices contain planted signals, so factors are found here; on real NSE data the
+# critic has so far accepted none. Used by scripts/build_demo.py.
+
+[backtest]
+rebalance = "weekly"
+
+[portfolio]
+long_only = true
