@@ -24,6 +24,8 @@ AlphaSwarm automates the whole cycle with eleven cooperating agents and puts the
 
 **Demo:** [siddhamshah972.github.io/Quant-Project/demo](https://siddhamshah972.github.io/Quant-Project/demo/) shows a full run (research, critic, portfolio, live paper trading) on synthetic data, next to the honest results on real NSE data. Rebuild it with `python scripts/build_demo.py`.
 
+[![AlphaSwarm demo page](docs/demo/preview.png)](https://siddhamshah972.github.io/Quant-Project/demo/)
+
 **See it working:** open [`docs/how_it_works.html`](docs/how_it_works.html) in a browser for an animated map of the whole machine, the two speeds, the safeguards and the results. To watch a running engine, `alphaswarm dashboard --state <dir>` serves a live dashboard (equity curve, latency, positions, factor library, agent events).
 
 On synthetic markets with planted alphas the loop finds them and trades them profitably, entirely on data it had never seen. On pure noise it **never deploys anything** (see [Validation](#validation)).
