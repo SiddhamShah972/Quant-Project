@@ -1,7 +1,7 @@
 # Instructions for AI coding agents (Antigravity, Claude Code, Codex, Cursor, ...)
 
-Read this whole file before changing anything. Then read `docs/NEXT_UPGRADES.md` if your task is one of
-the planned upgrades. These rules are how the project has been built so far; follow them so the code stays
+Read this whole file before changing anything. Then read `docs/NEXT_UPGRADES.md` (Upgrades 1–4) or
+`docs/PRACTICAL_UPGRADES.md` (Upgrades 5–7) if your task is one of the planned upgrades. These rules are how the project has been built so far; follow them so the code stays
 consistent whichever agent writes it.
 
 ## What the project is

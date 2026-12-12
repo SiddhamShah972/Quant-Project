@@ -204,4 +204,5 @@ or loosen any existing one (AGENTS.md rule 2). Default behaviour with `long_only
 Only after 1–3. A walk-forward gradient-boosted ranker that combines the accepted factors, the Upgrade 2 data
 and market regime features, as a fourth combination method next to `equal` / `icir` / `mvo`, behind the same
 critic and holdout. Plus a regime model and a better-briefed Claude researcher. Design to be agreed with the
-owner first.
+owner first. Comes after Upgrades 5–7 (`docs/PRACTICAL_UPGRADES.md`), which make the project usable
+for real investing first.
